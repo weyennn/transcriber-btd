@@ -38,6 +38,16 @@ const progressLabel = $("progress-label");
 const statusText = $("status-text");
 const logEl = $("log");
 const previewEl = $("preview");
+const unclearBar = $("unclear-bar");
+const unclearCount = $("unclear-count");
+const btnUnclearNext = $("btn-unclear-next");
+const btnEditAi = $("btn-edit-ai");
+const editPanel = $("edit-panel");
+const editArea = $("edit-area");
+const editStatus = $("edit-status");
+const UNCLEAR_PATTERN = /\[tidak jelas[^\]]*\]/gi;
+let unclearIndex = -1;
+let editKind = null;
 const historyEl = $("history");
 const supportedMediaExtensions = new Set([
   ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg",
@@ -753,8 +763,117 @@ btnCopy.addEventListener("click", async () => {
   }, 1800);
 });
 
+// Sorot setiap "[tidak jelas…]" di pratinjau dan hitung jumlahnya; teks lain tetap apa adanya.
+function setPreviewMarked(text) {
+  previewEl.replaceChildren();
+  let last = 0;
+  let count = 0;
+  for (const match of text.matchAll(UNCLEAR_PATTERN)) {
+    previewEl.append(text.slice(last, match.index));
+    const mark = document.createElement("mark");
+    mark.className = "perlu-cek";
+    mark.textContent = match[0];
+    previewEl.append(mark);
+    last = match.index + match[0].length;
+    count += 1;
+  }
+  previewEl.append(text.slice(last));
+  unclearIndex = -1;
+  unclearCount.textContent = count === 0
+    ? "Tidak ada bagian yang ditandai AI"
+    : count === 1 ? "1 bagian perlu dicek" : `${count} bagian perlu dicek`;
+  btnUnclearNext.disabled = count === 0;
+  unclearBar.classList.remove("hidden");
+  return count;
+}
+function lompatBagianTidakJelas() {
+  const marks = previewEl.querySelectorAll("mark.perlu-cek");
+  if (!marks.length) return;
+  unclearIndex = (unclearIndex + 1) % marks.length;
+  marks[unclearIndex].scrollIntoView({ block: "center", behavior: "smooth" });
+}
+btnUnclearNext.addEventListener("click", lompatBagianTidakJelas);
+
+// Edit hasil AI (notulensi dan transkrip rapi) sebelum diunduh.
+function editKindForTab(tab) {
+  return tab === "ai" ? "notulen" : tab === "cleaned" ? "rapi" : null;
+}
+function tutupEdit() {
+  editPanel.classList.add("hidden");
+  previewEl.classList.remove("hidden");
+  editKind = null;
+}
+async function bukaEdit() {
+  const tab = $("result-actions").dataset.activeTab;
+  const kind = editKindForTab(tab);
+  if (!kind || !resultFiles) return;
+  editStatus.textContent = "Memuat isi untuk diedit...";
+  previewEl.classList.add("hidden");
+  editPanel.classList.remove("hidden");
+  try {
+    const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/edit/${kind}`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "tidak dapat dimuat");
+    editKind = kind;
+    editArea.value = data.isi;
+    editStatus.textContent = data.sudah_diedit
+      ? "Sudah pernah diedit. Versi AI asli tetap tersimpan."
+      : "Versi AI asli akan dicadangkan sebelum perubahan pertama disimpan.";
+    editArea.focus();
+  } catch (error) {
+    tutupEdit();
+    previewEl.textContent = `Gagal membuka editor: ${error.message}`;
+    unclearBar.classList.add("hidden");
+  }
+}
+async function simpanEdit() {
+  if (!editKind || !resultFiles) return;
+  const tab = $("result-actions").dataset.activeTab;
+  editStatus.textContent = "Menyimpan dan membuat ulang DOCX/PDF...";
+  try {
+    const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/edit/${editKind}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isi: editArea.value }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "gagal menyimpan");
+    const kind = editKind;
+    tutupEdit();
+    await showTab(tab);
+    const pdfAda = (data.berkas || []).some((name) => name.endsWith(".pdf"));
+    statusText.textContent = kind === "notulen" && !pdfAda
+      ? "Perubahan disimpan. DOCX dibuat ulang; PDF belum bisa dibuat, gunakan DOCX."
+      : "Perubahan disimpan. Berkas unduhan sudah dibuat ulang.";
+  } catch (error) {
+    editStatus.textContent = `Belum tersimpan: ${error.message}`;
+  }
+}
+function cariBagianDiEditor() {
+  const teks = editArea.value;
+  const pola = /\[tidak jelas[^\]]*\]/gi;
+  pola.lastIndex = editArea.selectionEnd;
+  let match = pola.exec(teks);
+  if (!match) {
+    pola.lastIndex = 0;
+    match = pola.exec(teks);
+  }
+  if (!match) {
+    editStatus.textContent = "Tidak ada bagian yang ditandai AI.";
+    return;
+  }
+  editArea.focus();
+  editArea.setSelectionRange(match.index, match.index + match[0].length);
+}
+btnEditAi.addEventListener("click", bukaEdit);
+$("btn-edit-save").addEventListener("click", simpanEdit);
+$("btn-edit-cancel").addEventListener("click", tutupEdit);
+$("btn-edit-find").addEventListener("click", cariBagianDiEditor);
+
 async function showTab(tab) {
   setCopyable("", tab);
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
+  btnEditAi.classList.toggle("hidden", !editKindForTab(tab));
   document.querySelectorAll(".tab").forEach((item) => {
     const active = item.dataset.tab === tab;
     item.classList.toggle("active", active);
@@ -766,7 +885,14 @@ async function showTab(tab) {
   if (!resultFiles) return;
   const requestId = ++previewRequestId;
   const setPreview = (text) => {
-    if (requestId === previewRequestId) previewEl.textContent = text;
+    if (requestId === previewRequestId) {
+      previewEl.textContent = text;
+      unclearBar.classList.add("hidden");
+    }
+  };
+  // Hasil AI: bagian "[tidak jelas]" disorot dan bisa dilompati satu per satu.
+  const setMarked = (text) => {
+    if (requestId === previewRequestId) setPreviewMarked(text);
   };
   setPreview("Memuat hasil...");
   if (tab === "ai") {
@@ -777,7 +903,7 @@ async function showTab(tab) {
         return;
       }
       const data = await response.json();
-      setPreview(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
+      setMarked(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
     } catch (error) { setPreview(`Gagal memuat hasil: ${error.message}`); }
     return;
   }
@@ -789,7 +915,7 @@ async function showTab(tab) {
         const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/file/dokumen_${jenis}.md`);
         if (!response.ok) continue;
         const data = await response.json();
-        setPreview(data.content);
+        setMarked(data.content);
         return;
       }
       setPreview(empty);
@@ -804,7 +930,7 @@ async function showTab(tab) {
         return;
       }
       const data = await response.json();
-      setPreview(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
+      setMarked(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
     } catch (error) { setPreview(`Gagal memuat hasil: ${error.message}`); }
     return;
   }
