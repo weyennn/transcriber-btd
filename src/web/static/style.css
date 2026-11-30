@@ -361,6 +361,10 @@ details[open] > summary .chev { transform:rotate(180deg); }
   .steps li.is-active .name { display:inline; }
   .h3 { font-size:22px; }
   .tab { flex:1 1 70px; padding:0 8px; }
+  .split { gap:20px; }
+  .drop { min-height:170px; padding:20px 16px; }
+  .drop .tags .more { display:none; }
+  .settings-card { padding-top:20px; border-top:1px solid var(--line); }
   .sec-head p { font-size:15px; }
 }
 @media (prefers-reduced-motion: reduce) { .chev, .prog .track i, .btn { transition:none; } html { scroll-behavior:auto; } }
