@@ -275,13 +275,15 @@ async function checkEnv() {
 
 // ── Drop zone / file picker ──────────────────────────────────────────
 function handleSelectedInputFile() {
-  if (fileInput.files && fileInput.files.length) setFile(fileInput.files[0]);
+  if (fileInput.files && fileInput.files.length) setFiles(fileInput.files);
 }
 
 function clearSelectedFile() {
   if (running) return;
   selectedFile = null;
   uploadedPath = null;
+  batchFiles = [];
+  renderBatchList();
   fileInput.value = "";
   renderStepper();
   $("file-info").classList.add("hidden");
@@ -300,7 +302,7 @@ dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover
 dropzone.addEventListener("drop", (event) => {
   event.preventDefault();
   dropzone.classList.remove("dragover");
-  if (event.dataTransfer.files.length) setFile(event.dataTransfer.files[0]);
+  if (event.dataTransfer.files.length) setFiles(event.dataTransfer.files);
 });
 
 function formatBytes(bytes) {
@@ -335,7 +337,7 @@ function setFile(file) {
 
 const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 
-function uploadFile(file) {
+function uploadFile(file, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     uploadRequest = xhr;
@@ -345,7 +347,8 @@ function uploadFile(file) {
     xhr.upload.addEventListener("progress", (event) => {
       if (!event.lengthComputable) return;
       const ratio = event.loaded / event.total;
-      setProgress(Math.round(ratio * 20), `Mengunggah berkas... ${Math.round(ratio * 100)}%`);
+      if (onProgress) onProgress(ratio);
+      else setProgress(Math.round(ratio * 20), `Mengunggah berkas... ${Math.round(ratio * 100)}%`);
     });
     xhr.addEventListener("load", () => {
       uploadRequest = null;
@@ -373,8 +376,332 @@ function uploadFile(file) {
   });
 }
 
+
+// ── Antrean beberapa rekaman ─────────────────────────────────────────
+// Berkas diunggah satu per satu dari browser. Paling banyak `batchParallel` transkripsi
+// (batas per pengguna di server) aktif bersamaan; sisanya menunggu di browser.
+const MAX_BATCH_FILES = 10;
+const BATCH_POLL_MS = 3000;
+const BATCH_RETRY_MS = 15000;
+const BATCH_LABEL = {
+  menunggu: "Menunggu", mengunggah: "Mengunggah", antre: "Antre di server",
+  diproses: "Diproses", selesai: "Selesai", gagal: "Gagal", dibatalkan: "Dibatalkan",
+};
+const BATCH_FINAL = new Set(["selesai", "gagal", "dibatalkan"]);
+let batchFiles = [];          // [{file, state, percent, path, jobId, folder, error, message}]
+let batchRunning = false;
+let batchStopped = false;
+let batchUploading = false;
+let batchTimer = null;
+let batchTickBusy = false;
+let batchRetryAt = 0;
+let batchParallel = 2;
+let batchSettings = null;
+
+function fileRejectReason(file) {
+  const ext = file.name.includes(".") ? `.${file.name.split(".").pop().toLowerCase()}` : "";
+  if (!supportedMediaExtensions.has(ext)) return `format ${ext || "tanpa ekstensi"} tidak didukung`;
+  if (file.size > maxUploadBytes) return `ukuran ${formatBytes(file.size)} melebihi batas ${formatBytes(maxUploadBytes)}`;
+  return "";
+}
+
+function setFiles(fileList) {
+  if (batchRunning) {
+    log("Antrean rekaman masih berjalan. Pilih berkas baru setelah selesai.", "err");
+    return;
+  }
+  const files = [...fileList];
+  if (files.length === 1) {
+    batchFiles = [];
+    renderBatchList();
+    setFile(files[0]);
+    return;
+  }
+  const valid = [];
+  files.forEach((file) => {
+    const reason = fileRejectReason(file);
+    if (reason) log(`Berkas ${file.name} dilewati: ${reason}.`, "err");
+    else valid.push(file);
+  });
+  if (valid.length > MAX_BATCH_FILES) {
+    log(`Paling banyak ${MAX_BATCH_FILES} rekaman sekali proses; ${valid.length - MAX_BATCH_FILES} berkas terakhir tidak diambil.`, "err");
+    valid.length = MAX_BATCH_FILES;
+  }
+  batchFiles = [];
+  renderBatchList();
+  if (valid.length <= 1) {
+    if (valid.length === 1) setFile(valid[0]);
+    else clearSelectedFile();
+    return;
+  }
+  batchFiles = valid.map((file) => ({ file, state: "menunggu", percent: 0 }));
+  showBatchSelection();
+  log(`${valid.length} rekaman dipilih. Rekaman akan diunggah dan diproses berurutan.`);
+}
+
+function showBatchSelection() {
+  selectedFile = batchFiles.length ? batchFiles[0].file : null;
+  uploadedPath = null;
+  const total = batchFiles.reduce((sum, item) => sum + item.file.size, 0);
+  $("file-name").textContent = `${batchFiles.length} rekaman`;
+  $("file-meta").textContent = `dipilih · total ${formatBytes(total)}`;
+  $("file-info").classList.remove("hidden");
+  renderBatchList();
+  renderStepper();
+  btnTranscribe.disabled = running;
+  statusText.textContent = `${batchFiles.length} rekaman siap diproses.`;
+}
+
+function renderBatchList() {
+  const list = $("batch-list");
+  list.replaceChildren();
+  list.classList.toggle("hidden", batchFiles.length < 2);
+  batchFiles.forEach((item, index) => {
+    const li = document.createElement("li");
+    li.className = `batch-item is-${item.state}`;
+    const name = document.createElement("span");
+    name.className = "bname";
+    name.textContent = item.file.name;
+    name.title = item.file.name;
+    const state = document.createElement("span");
+    state.className = "bstate";
+    const withPercent = ["mengunggah", "diproses"].includes(item.state);
+    state.textContent = withPercent ? `${BATCH_LABEL[item.state]} ${item.percent || 0}%` : BATCH_LABEL[item.state];
+    state.title = item.error || item.message || "";
+    li.append(name, state);
+    if (!batchRunning && item.state === "menunggu") {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bdel";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `Hapus ${item.file.name} dari daftar`);
+      remove.addEventListener("click", () => {
+        batchFiles.splice(index, 1);
+        if (batchFiles.length === 1) {
+          const sisa = batchFiles[0].file;
+          batchFiles = [];
+          renderBatchList();
+          setFile(sisa);
+        } else {
+          showBatchSelection();
+        }
+      });
+      li.append(remove);
+    }
+    list.appendChild(li);
+  });
+}
+
+function updateBatchProgress() {
+  const total = batchFiles.length;
+  if (!total) return;
+  const sum = batchFiles.reduce((acc, item) => acc + (BATCH_FINAL.has(item.state) ? 100 : item.percent || 0), 0);
+  const done = batchFiles.filter((item) => BATCH_FINAL.has(item.state)).length;
+  setProgress(Math.round(sum / total), `${done} dari ${total} rekaman selesai diproses`);
+}
+
+async function startBatch() {
+  if (running || batchFiles.length < 2) return;
+  if (!(await closeEditForJob())) return;
+  if (!(await ensureSession())) return;
+  try {
+    const response = await apiFetch("api/jobs/worker-status");
+    if (response.ok) batchParallel = Math.max(1, Number((await response.json()).per_user) || 2);
+  } catch (error) {
+    batchParallel = 2;
+  }
+  batchSettings = { model: $("model").value, language: $("language").value };
+  batchFiles.forEach((item) => Object.assign(item, { state: "menunggu", percent: 0, path: null, jobId: null, folder: null, error: "" }));
+  batchRunning = true;
+  batchStopped = false;
+  batchRetryAt = 0;
+  setActionControlsLocked(true);
+  running = true;
+  startCancelled = false;
+  currentJobId = null;
+  currentJobKind = "transcribe";
+  hideResume();
+  btnCancel.disabled = false;
+  resetResult();
+  setProgress(0, `Memproses ${batchFiles.length} rekaman...`);
+  const lipatan = logEl.closest("details");
+  if (lipatan) lipatan.open = true;
+  log(`Antrean ${batchFiles.length} rekaman dimulai (model=${batchSettings.model}, bahasa=${batchSettings.language}). `
+    + `Paling banyak ${batchParallel} diproses bersamaan.`);
+  renderBatchList();
+  batchTimer = window.setInterval(batchTick, BATCH_POLL_MS);
+  batchTick();
+}
+
+async function batchTick() {
+  if (!batchRunning || batchTickBusy) return;
+  batchTickBusy = true;
+  try {
+    await pollBatchJobs();
+    if (!batchStopped) startNextBatchItem();
+    updateBatchProgress();
+    renderBatchList();
+    const unfinished = batchFiles.some((item) => !BATCH_FINAL.has(item.state));
+    if (!unfinished && !batchUploading) finishBatch();
+  } finally {
+    batchTickBusy = false;
+  }
+}
+
+async function pollBatchJobs() {
+  const active = batchFiles.filter((item) => item.jobId && ["antre", "diproses"].includes(item.state));
+  await Promise.all(active.map(async (item) => {
+    try {
+      const response = await apiFetch(`api/jobs/${encodeURIComponent(item.jobId)}`);
+      if (response.status === 404) {
+        setBatchState(item, "gagal", "Proses tidak ditemukan lagi di server");
+        return;
+      }
+      if (!response.ok) return;
+      applyBatchJob(item, await response.json());
+    } catch (error) {
+      // Gangguan sesaat: dicek lagi pada putaran berikutnya.
+    }
+  }));
+}
+
+function applyBatchJob(item, job) {
+  if (job.status === "pending" || job.status === "running") {
+    item.percent = 20 + Math.round((Number(job.progress) || 0) * 0.8);
+    item.message = job.message || "";
+    setBatchState(item, job.status === "running" ? "diproses" : "antre");
+  } else if (job.status === "done") {
+    item.percent = 100;
+    item.folder = job.output_dir ? String(job.output_dir).split(/[\\/]/).pop() : null;
+    setBatchState(item, "selesai");
+  } else if (job.status === "cancelled") {
+    setBatchState(item, "dibatalkan");
+  } else {
+    setBatchState(item, "gagal", job.error || job.message || "Proses gagal");
+  }
+}
+
+function setBatchState(item, state, error = "") {
+  if (item.state === state) return;
+  item.state = state;
+  if (error) item.error = error;
+  const name = item.file.name;
+  if (state === "selesai") log(`Selesai: ${name}${item.folder ? ` → ${item.folder}` : ""}`);
+  else if (state === "gagal") log(`Gagal: ${name}. ${item.error || ""}`.trim(), "err");
+  else if (state === "dibatalkan") log(`Dibatalkan: ${name}`);
+  else if (state === "diproses") log(`Diproses: ${name}`);
+  if (BATCH_FINAL.has(state)) refreshHistory();
+}
+
+function startNextBatchItem() {
+  if (batchUploading || Date.now() < batchRetryAt) return;
+  const active = batchFiles.filter((item) => ["antre", "diproses"].includes(item.state)).length;
+  if (active >= batchParallel) return;
+  const item = batchFiles.find((entry) => entry.state === "menunggu");
+  if (!item) return;
+  batchUploading = true;
+  submitBatchItem(item).finally(() => {
+    batchUploading = false;
+    batchTick();
+  });
+}
+
+async function submitBatchItem(item) {
+  try {
+    if (!item.path) {
+      item.state = "mengunggah";
+      item.percent = 0;
+      renderBatchList();
+      const up = await uploadFile(item.file, (ratio) => {
+        item.percent = Math.round(ratio * 20);
+        updateBatchProgress();
+        renderBatchList();
+      });
+      item.path = up.path;
+      item.percent = 20;
+      log(`Pengunggahan selesai: ${up.filename} (${formatBytes(up.size)})`);
+    }
+    if (batchStopped) {
+      setBatchState(item, "dibatalkan");
+      return;
+    }
+    const response = await apiFetch("api/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ audio_path: item.path, ...batchSettings }),
+    });
+    if (response.status === 429) {
+      // Batas per pengguna atau antrean server penuh (mis. ada proses dari tab lain):
+      // tunggu lalu coba lagi tanpa mengunggah ulang.
+      const error = await response.json().catch(() => ({}));
+      item.state = "menunggu";
+      batchRetryAt = Date.now() + BATCH_RETRY_MS;
+      log(`${item.file.name}: ${error.detail || "server sedang penuh."} Dicoba lagi otomatis.`);
+      return;
+    }
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.detail || "Gagal memulai transkripsi");
+    }
+    const job = await response.json();
+    item.jobId = job.id;
+    if (batchStopped) {
+      apiFetch(`api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }).catch(() => {});
+      setBatchState(item, "dibatalkan");
+      return;
+    }
+    item.message = job.queue_position > 0 ? `Menunggu antrean · urutan ${job.queue_position}` : "";
+    log(`Transkripsi dimulai: ${item.file.name} (${job.id})`);
+    setBatchState(item, job.queue_position > 0 ? "antre" : "diproses");
+  } catch (error) {
+    if (error.name === "AbortError") setBatchState(item, "dibatalkan");
+    else setBatchState(item, "gagal", error.message);
+  }
+}
+
+function cancelBatch() {
+  batchStopped = true;
+  btnCancel.disabled = true;
+  statusText.textContent = "Membatalkan antrean...";
+  if (uploadRequest) uploadRequest.abort();
+  batchFiles.forEach((item) => {
+    if (item.state === "menunggu") setBatchState(item, "dibatalkan");
+    else if (item.jobId && ["antre", "diproses"].includes(item.state)) {
+      apiFetch(`api/jobs/${encodeURIComponent(item.jobId)}/cancel`, { method: "POST" }).catch(() => {});
+    }
+  });
+  batchTick();
+}
+
+function finishBatch() {
+  if (batchTimer) window.clearInterval(batchTimer);
+  batchTimer = null;
+  batchRunning = false;
+  const count = (state) => batchFiles.filter((item) => item.state === state).length;
+  const ok = count("selesai");
+  const summary = [`${ok} berhasil`, count("gagal") && `${count("gagal")} gagal`,
+    count("dibatalkan") && `${count("dibatalkan")} dibatalkan`].filter(Boolean).join(", ");
+  // Daftar tetap tampil sebagai laporan; pilihan dikosongkan agar tidak terkirim ulang.
+  selectedFile = null;
+  fileInput.value = "";
+  $("file-name").textContent = `${batchFiles.length} rekaman`;
+  $("file-meta").textContent = summary;
+  endJob();
+  setProgress(ok ? 100 : 0, "");
+  const judul = batchStopped ? "Antrean dihentikan" : "Antrean selesai";
+  statusText.textContent = `${judul}: ${summary}.`;
+  log(`${judul}: ${summary}.`);
+  renderBatchList();
+  const first = batchFiles.find((item) => item.state === "selesai" && item.folder);
+  if (first) loadResult(first.folder, null, "txt");
+}
+
 // ── Upload + transcribe ──────────────────────────────────────────────
 btnTranscribe.addEventListener("click", async () => {
+  if (batchFiles.length >= 2) {
+    await startBatch();
+    return;
+  }
   if (!selectedFile || running || selectedFile.size > maxUploadBytes) return;
   if (!(await closeEditForJob())) return;
   setActionControlsLocked(true);
@@ -628,6 +955,17 @@ function endJob() {
 
 // ── Cancel ───────────────────────────────────────────────────────────
 btnCancel.addEventListener("click", async () => {
+  if (batchRunning) {
+    const yakin = await confirmDialog({
+      title: "Batalkan antrean ini?",
+      message: "Rekaman yang sedang diproses dihentikan dan yang belum diunggah tidak akan diproses. Rekaman yang sudah selesai tetap ada di riwayat.",
+      confirmLabel: "Ya, batalkan semua",
+      cancelLabel: "Lanjutkan proses",
+      tone: "peringatan",
+    });
+    if (yakin && batchRunning) cancelBatch();
+    return;
+  }
   if (uploadRequest) {
     statusText.textContent = "Membatalkan pengunggahan...";
     uploadRequest.abort();
@@ -1683,7 +2021,9 @@ setInterval(() => {
   if (!$("dashboard-shell").classList.contains("hidden")) refreshHistory();
 }, 15000);
 window.addEventListener("beforeunload", (event) => {
-  if (editDirty()) {
+  // Berkas yang belum terkirim hanya ada di browser; muat ulang menghapusnya dari antrean.
+  const batchBelumTerkirim = batchRunning && batchFiles.some((item) => ["menunggu", "mengunggah"].includes(item.state));
+  if (editDirty() || batchBelumTerkirim) {
     // Browser menampilkan peringatan bawaannya sendiri; teksnya tidak bisa diatur.
     event.preventDefault();
     event.returnValue = "";

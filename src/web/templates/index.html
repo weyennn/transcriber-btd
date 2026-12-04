@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#003b5c">
 <link rel="icon" type="image/svg+xml" href="static/assets/pandora-favicon.svg?v=20260929">
 <title>Pandora | Transcriber Audio UGM</title>
-<link rel="stylesheet" href="static/style.css?v=mobile1">
+<link rel="stylesheet" href="static/style.css?v=batch1">
 <script>
 // Cegah kedipan halaman depan saat sesi login masih diperiksa: portal disembunyikan
 // sebentar, lalu dimunculkan kembali oleh app.js bila ternyata belum masuk.
@@ -105,11 +105,11 @@ setTimeout(function () {
                 <div><div class="eyebrow">01 / AUDIO</div><h3 class="h3">Pilih file audio.</h3></div>
                 <div id="dropzone" class="drop" role="group" aria-describedby="dropzone-hint">
                   <span class="ic" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V5"/><path d="M7 9l5-5 5 5"/><path d="M5 19h14"/></svg></span>
-                  <b>Letakkan berkas audio di sini</b>
+                  <b>Letakkan satu atau beberapa berkas audio di sini</b>
                   <span class="sub">atau <u>pilih dari perangkat</u></span>
                   <span id="dropzone-hint" class="tags"><span>MP3</span><span>WAV</span><span>M4A</span><span>FLAC</span><span>MP4</span><span class="more">+ aac, ogg, wma, aiff, amr, opus, webm, mov, mkv, avi</span></span>
                   <label class="file-picker" for="file-input">Pilih dari perangkat</label>
-                  <input class="file-input" type="file" id="file-input" accept=".mp3,.wav,.m4a,.flac,.aac,.ogg,.wma,.aiff,.aif,.amr,.opus,.webm,.mp4,.m4v,.mov,.mkv,.avi" aria-label="Pilih file audio">
+                  <input class="file-input" type="file" id="file-input" multiple accept=".mp3,.wav,.m4a,.flac,.aac,.ogg,.wma,.aiff,.aif,.amr,.opus,.webm,.mp4,.m4v,.mov,.mkv,.avi" aria-label="Pilih satu atau beberapa file audio">
                 </div>
                 <div id="file-info" class="fitem hidden">
                   <span class="ficon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F0C766" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10v4"/><path d="M8 6v12"/><path d="M12 3v18"/><path d="M16 8v8"/><path d="M20 11v2"/></svg></span>
@@ -119,6 +119,7 @@ setTimeout(function () {
                   </div>
                   <button id="btn-remove-file" class="btn btn-plain fdel" type="button" aria-label="Hapus file yang dipilih">Hapus</button>
                 </div>
+                <ol id="batch-list" class="batch-list hidden" aria-label="Daftar rekaman dalam antrean" aria-live="polite"></ol>
               </div>
 
               <div class="split-b settings-card">
@@ -305,6 +306,6 @@ setTimeout(function () {
     </div>
   </form>
 </dialog>
-<script src="static/app.js?v=fe-audit1"></script>
+<script src="static/app.js?v=batch1"></script>
 </body>
 </html>

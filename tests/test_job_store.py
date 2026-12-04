@@ -281,3 +281,23 @@ def test_ai_job_tetap_mengakhiri_stream_bila_sqlite_gagal(tmp_path, monkeypatch,
     assert job.events._items[-1]["type"] == "job_end"
     assert jobs._ai_slot.acquire(blocking=False)   # slot AI dilepas
     jobs._ai_slot.release()
+
+
+def test_status_job_hidup_membawa_progres_dan_pesan(tmp_path, monkeypatch):
+    """Polling status (antrean multi-berkas) membaca progres dari job yang masih di memori."""
+    manager = _fresh_manager(tmp_path, monkeypatch)
+    jobs = manager.JobManager()
+    seen = {}
+
+    def transcribe(cls, audio_path, config, callbacks):
+        callbacks["on_progress"](42, "Mentranskripsi bagian 2/5")
+        seen.update(job.to_dict())
+
+    monkeypatch.setattr(manager.TranscribeEngine, "transcribe", classmethod(transcribe))
+    job = manager.TranscribeJob("pg1", str(tmp_path / "a.mp3"), {})
+    assert job.to_dict()["progress"] == 0 and job.to_dict()["message"]
+    jobs._register(job)
+    jobs._run_transcribe_with_slot(job)
+
+    assert seen["progress"] == 42 and seen["message"] == "Mentranskripsi bagian 2/5"
+    assert job.to_dict()["progress"] == 100

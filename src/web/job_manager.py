@@ -147,6 +147,9 @@ class TranscribeJob:
         self.created_at = time.time()
         self.thread = None
         self.queue_position = 0  # 0 = tidak sedang menunggu
+        # Progres terakhir, untuk polling status (antrean multi-berkas di browser).
+        self.progress = 0
+        self.message = "Menunggu worker..."
 
     def to_dict(self):
         return {
@@ -159,6 +162,8 @@ class TranscribeJob:
             "error": self.error,
             "created_at": self.created_at,
             "queue_position": self.queue_position,
+            "progress": self.progress,
+            "message": self.message,
         }
 
 
@@ -252,6 +257,7 @@ class JobManager:
                 last = position
                 job.queue_position = position
                 message = f"Menunggu antrean · urutan {position}"
+                job.message = message
                 _store_update(job, message=message)
                 job.events.put({"type": "log", "message": message})
                 job.events.put({"type": "progress", "percent": 0, "message": message})
@@ -412,6 +418,7 @@ class JobManager:
             job.events.put({"type": "log", "message": msg})
 
         def on_progress(pct, msg):
+            job.progress, job.message = pct, msg
             # SQLite hanya ditulis saat persen berubah; ribuan segmen tidak
             # perlu ribuan commit. Event ke browser tetap dikirim tiap kali.
             if pct != last_saved["percent"]:
@@ -471,7 +478,7 @@ class JobManager:
             terminal_fields = {"status": job.status, "output_dir": job.output_dir,
                                "metadata_json": job.metadata, "error": job.error}
             if job.status == "done":
-                terminal_fields["progress"] = 100
+                terminal_fields["progress"] = job.progress = 100
             _store_update(job, **terminal_fields)
         finally:
             # Unggahan sudah diproses (atau job berakhir); jangan menumpuk di disk.
@@ -498,6 +505,7 @@ class JobManager:
                 job.events.put({"type": "log", "message": msg})
 
             def on_progress(pct, msg):
+                job.progress, job.message = pct, msg
                 _store_update(job, progress=pct, message=msg)
                 job.events.put({"type": "progress", "percent": pct, "message": msg})
 
@@ -530,6 +538,8 @@ class JobManager:
                 job.events.put({"type": "error",
                                 "error": f"{type(e).__name__}: {e}" if error_with_type else job.error})
 
+            if job.status == "done":
+                job.progress = 100
             terminal_fields = {"status": job.status, "output_dir": job.output_dir,
                                "metadata_json": job.metadata, "error": job.error,
                                "progress": 100 if job.status == "done" else 0}
