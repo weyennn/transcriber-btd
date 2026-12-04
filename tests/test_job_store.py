@@ -1,6 +1,8 @@
 import importlib
 import json
 
+import pytest
+
 
 def test_job_store_persists_and_marks_running_interrupted(tmp_path, monkeypatch):
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
@@ -185,3 +187,97 @@ def test_failed_job_with_checkpoint_keeps_upload_and_marks_resumable(tmp_path, m
     jobs._register(job2)
     jobs._run_transcribe(job2)
     assert not audio.exists()   # tanpa titik simpan, unggahan dibuang seperti biasa
+
+
+def _ai_manager_blocked(tmp_path, monkeypatch):
+    """JobManager yang job AI-nya tertahan sampai `release` di-set (tanpa memanggil AI)."""
+    manager = _fresh_manager(tmp_path, monkeypatch)
+    jobs = manager.JobManager()
+    release = __import__("threading").Event()
+
+    def tahan(job):
+        release.wait(5)
+        job.status = "done"
+        jobs._finish(job)
+
+    monkeypatch.setattr(jobs, "_run_cleanup", tahan)
+    monkeypatch.setattr(jobs, "_run_ai", tahan)
+    return manager, jobs, release
+
+
+def test_ai_job_ganda_untuk_folder_sama_ditolak(tmp_path, monkeypatch):
+    manager, jobs, release = _ai_manager_blocked(tmp_path, monkeypatch)
+    folder = tmp_path / "01_rapat"
+    folder.mkdir()
+    try:
+        jobs.create_cleanup(str(folder), owner_id="legacy")
+        with pytest.raises(manager.JobConflict):
+            jobs.create_cleanup(str(folder), owner_id="legacy")
+        jobs.create_ai(str(folder), owner_id="legacy")   # jenis lain di folder yang sama boleh
+        assert jobs.folder_busy(folder, "legacy")
+        assert not jobs.folder_busy(folder, "a" * 64)    # pengguna lain tidak terpengaruh
+    finally:
+        release.set()
+
+
+def test_ai_job_dibatasi_per_pengguna(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAX_AI_PER_USER", "2")
+    manager, jobs, release = _ai_manager_blocked(tmp_path, monkeypatch)
+    folders = []
+    for name in ("01_a", "02_b", "03_c"):
+        (tmp_path / name).mkdir()
+        folders.append(str(tmp_path / name))
+    try:
+        jobs.create_cleanup(folders[0], owner_id="legacy")
+        jobs.create_cleanup(folders[1], owner_id="legacy")
+        with pytest.raises(manager.QueueFull, match="batas 2"):
+            jobs.create_cleanup(folders[2], owner_id="legacy")
+        jobs.create_cleanup(folders[2], owner_id="b" * 64)   # pengguna lain punya jatah sendiri
+    finally:
+        release.set()
+
+
+def test_ai_job_yang_gagal_didaftarkan_tidak_memakan_jatah(tmp_path, monkeypatch):
+    manager, jobs, release = _ai_manager_blocked(tmp_path, monkeypatch)
+    folder = tmp_path / "01_rapat"
+    folder.mkdir()
+
+    def boom(job):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(manager.job_store, "create", boom)
+    with pytest.raises(RuntimeError):
+        jobs.create_cleanup(str(folder), owner_id="legacy")
+    assert not jobs.folder_busy(folder, "legacy")
+    release.set()
+
+
+@pytest.mark.parametrize("runner", ["_run_cleanup", "_run_ai", "_run_document"])
+def test_ai_job_tetap_mengakhiri_stream_bila_sqlite_gagal(tmp_path, monkeypatch, runner):
+    manager = _fresh_manager(tmp_path, monkeypatch)
+    jobs = manager.JobManager()
+    import src.notulen.ai_generator as gen
+    import src.pandora_documents.layanan as layanan
+
+    def selesai(*args):
+        callbacks = args[-1]
+        callbacks["on_progress"](50, "setengah")
+        callbacks["on_finished"]({"ok": True})
+
+    monkeypatch.setattr(gen, "generate_cleanup", selesai)
+    monkeypatch.setattr(gen, "generate_notulen_docx", selesai)
+    monkeypatch.setattr(layanan, "susun_dokumen", selesai)
+
+    def boom(job, **fields):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(manager.job_store, "update", boom)
+    kind = {"_run_cleanup": "ai_cleanup", "_run_ai": "ai_notulen", "_run_document": "ai_document"}[runner]
+    job = manager.TranscribeJob("ai1", str(tmp_path), {}, kind=kind)
+    jobs._register(job)
+    getattr(jobs, runner)(job)
+
+    assert job.status == "done"
+    assert job.events._items[-1]["type"] == "job_end"
+    assert jobs._ai_slot.acquire(blocking=False)   # slot AI dilepas
+    jobs._ai_slot.release()

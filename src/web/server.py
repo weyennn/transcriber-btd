@@ -16,7 +16,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -34,7 +34,7 @@ from src.utils.paths import HASIL_DIR, list_history, result_dir_for, upload_dir_
 from src.web.identitas import nama_pencatat
 from src.notulen import edit_ai
 from src.web.auth import auth_me, callback as auth_callback, get_current_user, is_archive_admin, login as auth_login, logout as auth_logout, user_id
-from src.web.job_manager import JobManager, QueueFull
+from src.web.job_manager import JobConflict, JobManager, QueueFull
 from src.web import job_store
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -462,6 +462,17 @@ def job_cancel(job_id: str, _user: dict = Depends(get_current_user)):
 
 
 
+@contextmanager
+def _ai_job_errors():
+    """Penolakan job AI menjadi pesan HTTP: 409 job ganda, 429 batas pengguna."""
+    try:
+        yield
+    except JobConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except QueueFull as exc:
+        raise HTTPException(429, str(exc)) from exc
+
+
 @app.post("/api/notulen/ai")
 def notulen_ai(body: dict, _user: dict = Depends(get_current_user)):
     """Buat notulen AI dari transkrip di folder hasil → DOCX."""
@@ -476,7 +487,8 @@ def notulen_ai(body: dict, _user: dict = Depends(get_current_user)):
         raise HTTPException(404, "Folder hasil tidak ditemukan")
     if not resolved.is_relative_to(_user_result_dir(_user).resolve()):
         raise HTTPException(404, "Folder hasil tidak ditemukan")
-    return jobs.create_ai(str(fpath), owner_id=_owner_id(_user), notulis=nama_pencatat(_user)).to_dict()
+    with _ai_job_errors():
+        return jobs.create_ai(str(fpath), owner_id=_owner_id(_user), notulis=nama_pencatat(_user)).to_dict()
 
 TEXT_EXT = {".txt", ".md"}
 MAX_TEXT_BYTES = _env_int("MAX_TEXT_BYTES", 5 * 1024**2)
@@ -514,7 +526,8 @@ async def notulen_from_text(file: UploadFile = File(...), _user: dict = Depends(
     folder = Path(TranscribeEngine.reserve_folder(stem_, output_root))
     try:
         (folder / "transkrip.txt").write_text(text + "\n", encoding="utf-8")
-        job = jobs.create_ai(str(folder), owner_id=_owner_id(_user), notulis=nama_pencatat(_user))
+        with _ai_job_errors():
+            job = jobs.create_ai(str(folder), owner_id=_owner_id(_user), notulis=nama_pencatat(_user))
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
@@ -547,8 +560,9 @@ def document_generate(body: dict, _user: dict = Depends(get_current_user)):
     isian = body.get("kepala") if isinstance(body.get("kepala"), dict) else {}
     kepala = {item["kunci"]: bersihkan_isian(isian.get(item["kunci"]))
               for item in rencana[jenis]["kepala"]}
-    return jobs.create_document(str(fpath), jenis=jenis, judul=bersihkan_isian(body.get("judul")),
-                                kepala=kepala, owner_id=_owner_id(_user)).to_dict()
+    with _ai_job_errors():
+        return jobs.create_document(str(fpath), jenis=jenis, judul=bersihkan_isian(body.get("judul")),
+                                    kepala=kepala, owner_id=_owner_id(_user)).to_dict()
 
 
 @app.post("/api/transcript/cleanup")
@@ -568,7 +582,8 @@ def transcript_cleanup(body: dict, _user: dict = Depends(get_current_user)):
         raise HTTPException(404, "Folder hasil tidak ditemukan")
     if not resolved.is_relative_to(_user_result_dir(_user).resolve()):
         raise HTTPException(404, "Folder hasil tidak ditemukan")
-    return jobs.create_cleanup(str(fpath), owner_id=_owner_id(_user)).to_dict()
+    with _ai_job_errors():
+        return jobs.create_cleanup(str(fpath), owner_id=_owner_id(_user)).to_dict()
 
 
 # ── History (hasil transkripsi) ──────────────────────────────────────────
@@ -644,13 +659,6 @@ def _editable_folder(folder_name: str, kind: str, user: dict) -> Path:
     return folder
 
 
-def _folder_sedang_diproses(folder: Path, user: dict) -> bool:
-    for job in jobs.active(_owner_id(user)):
-        if Path(str(job.get("output_dir") or "")).name == folder.name and job.get("status") in {"pending", "running"}:
-            return True
-    return False
-
-
 @app.get("/api/history/{folder_name}/edit/{kind}")
 def ai_edit_get(folder_name: str, kind: str, _user: dict = Depends(get_current_user)):
     folder = _editable_folder(folder_name, kind, _user)
@@ -669,7 +677,7 @@ def ai_edit_put(folder_name: str, kind: str, payload: dict, _user: dict = Depend
         raise HTTPException(400, "Isi tidak boleh kosong")
     if len(isi) > 300_000:
         raise HTTPException(413, "Isi terlalu panjang")
-    if _folder_sedang_diproses(folder, _user):
+    if jobs.folder_busy(folder, _owner_id(_user)):
         raise HTTPException(409, "Masih ada proses untuk hasil ini. Tunggu sampai selesai, lalu simpan.")
     try:
         berkas = edit_ai.simpan_edit(
@@ -690,7 +698,8 @@ def delete_history(folder_name: str, _user: dict = Depends(get_current_user)):
     folder = _result_folder_for_user(folder_name, _owner_id(_user))
     if not folder.is_dir():
         raise HTTPException(404, "Folder hasil tidak ditemukan")
-    import shutil
+    if jobs.folder_busy(folder, _owner_id(_user)):
+        raise HTTPException(409, "Hasil ini masih diproses. Batalkan atau tunggu prosesnya selesai, lalu hapus.")
     shutil.rmtree(folder)
     return {"ok": True, "deleted": folder_name}
 

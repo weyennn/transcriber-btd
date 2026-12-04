@@ -83,6 +83,18 @@ def _nama_asli(name: str) -> str:
     return f"{path.stem}.asli{path.suffix}"
 
 
+def hapus_cadangan(folder: Path, kind: str) -> None:
+    """Buang cadangan `*.asli.*` saat AI membuat hasil baru.
+
+    Cadangan menyimpan versi AI sebelum diedit; begitu AI menulis versi baru,
+    cadangan lama tidak lagi mewakili hasil ini dan harus dibuat ulang saat
+    edit berikutnya.
+    """
+    spec = JENIS[kind]
+    for name in (spec["md"], spec["txt"]):
+        (Path(folder) / _nama_asli(name)).unlink(missing_ok=True)
+
+
 def _cadangkan(folder: Path, name: str) -> None:
     src = folder / name
     dst = folder / _nama_asli(name)

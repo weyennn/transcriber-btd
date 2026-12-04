@@ -210,6 +210,22 @@ def test_notulen_keeps_other_outputs_when_pdf_render_fails(hasil_folder, fake_ll
     assert os.path.isfile(result["txt_path"])
 
 
+def test_notulen_ulang_membuang_pdf_lama_bila_pdf_baru_gagal(hasil_folder, fake_llm, monkeypatch):
+    def pdf_palsu(notula, path):
+        with open(path, "wb") as berkas:
+            berkas.write(b"%PDF versi lama")
+        return str(path)
+
+    monkeypatch.setattr(ai_generator.render_notula, "bentuk_pdf", pdf_palsu)
+    lama = generate_notulen_docx(str(hasil_folder))["pdf_path"]
+    assert os.path.isfile(lama)
+
+    monkeypatch.setattr(ai_generator.render_notula, "bentuk_pdf",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("Typst gagal")))
+    assert generate_notulen_docx(str(hasil_folder))["pdf_path"] is None
+    assert not os.path.exists(lama)   # PDF versi lama tidak tertinggal untuk diunduh
+
+
 def test_typst_converter_reports_missing_cli(tmp_path, monkeypatch):
     from src.export import typst_converter
     monkeypatch.setattr(typst_converter.shutil, "which", lambda name: None)

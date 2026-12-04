@@ -150,16 +150,66 @@ def test_endpoint_tolak_nama_folder_tidak_valid(client):
     assert api.get("/api/history/not-valid/edit/rapi").status_code == 400
 
 
-def test_endpoint_tolak_simpan_saat_job_masih_berjalan(client, monkeypatch):
+def _daftarkan_job(server, job_id, kind, folder, status="running"):
+    """Job sungguhan di registry: job AI menyimpan folder di audio_path, transkripsi di config."""
+    from src.web.job_manager import TranscribeJob
+    if kind == "transcribe":
+        job = TranscribeJob(job_id, "/data/uploads/a.mp3", {"output_dir": str(folder)}, owner_id="legacy")
+    else:
+        job = TranscribeJob(job_id, str(folder.resolve()), {}, kind=kind, owner_id="legacy")
+    job.status = status
+    server.jobs._register(job)
+    return job
+
+
+@pytest.mark.parametrize("kind", ["ai_notulen", "ai_cleanup", "transcribe"])
+def test_endpoint_tolak_simpan_saat_job_masih_berjalan(client, kind):
     api, server = client
     folder = server.HASIL_DIR / "01_Wawancara"
     _siapkan(folder, "transkrip_rapi_ai.md", "transkrip_rapi_ai.txt", RAPI_MD)
-    monkeypatch.setattr(server.jobs, "active", lambda owner_id: [
-        {"output_dir": "01_Wawancara", "status": "running"}])
+    job = _daftarkan_job(server, f"busy-{kind}", kind, folder, status="pending")
 
     response = api.put("/api/history/01_Wawancara/edit/rapi", json={"isi": "Tidak boleh tersimpan."})
     assert response.status_code == 409
     assert "Tidak boleh" not in (folder / "transkrip_rapi_ai.md").read_text(encoding="utf-8")
+
+    job.status = "done"   # job selesai: simpan diterima
+    assert api.put("/api/history/01_Wawancara/edit/rapi", json={"isi": "Boleh."}).status_code == 200
+
+
+def test_job_di_folder_lain_tidak_menghalangi_simpan(client):
+    api, server = client
+    folder = server.HASIL_DIR / "01_Wawancara"
+    _siapkan(folder, "transkrip_rapi_ai.md", "transkrip_rapi_ai.txt", RAPI_MD)
+    (server.HASIL_DIR / "02_Lain").mkdir()
+    _daftarkan_job(server, "other", "ai_notulen", server.HASIL_DIR / "02_Lain")
+
+    assert api.put("/api/history/01_Wawancara/edit/rapi", json={"isi": "Boleh."}).status_code == 200
+
+
+def test_hapus_folder_ditolak_saat_masih_diproses(client):
+    api, server = client
+    folder = server.HASIL_DIR / "01_Wawancara"
+    _siapkan(folder, "transkrip_rapi_ai.md", "transkrip_rapi_ai.txt", RAPI_MD)
+    job = _daftarkan_job(server, "del-busy", "transcribe", folder)
+
+    assert api.delete("/api/history/01_Wawancara").status_code == 409
+    assert folder.is_dir()
+    job.status = "cancelled"
+    assert api.delete("/api/history/01_Wawancara").status_code == 200
+    assert not folder.exists()
+
+
+def test_cadangan_asli_dibuang_saat_ai_membuat_hasil_baru(tmp_path):
+    folder = tmp_path / "01_Wawancara"
+    _siapkan(folder, "transkrip_rapi_ai.md", "transkrip_rapi_ai.txt", RAPI_MD)
+    edit_ai.simpan_edit(folder, "rapi", "Sudah diedit.")
+    assert edit_ai.baca_edit(folder, "rapi")["sudah_diedit"] is True
+
+    edit_ai.hapus_cadangan(folder, "rapi")
+
+    assert not list(folder.glob("*.asli.*"))
+    assert edit_ai.baca_edit(folder, "rapi")["sudah_diedit"] is False
 
 
 def test_riwayat_menyembunyikan_cadangan_asli_dan_unduhan_no_store(client):
