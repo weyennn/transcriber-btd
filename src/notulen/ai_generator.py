@@ -417,6 +417,7 @@ def generate_cleanup(output_dir: str, callbacks: dict = None, cancel_event=None)
         "- Catatan: hasil AI perlu ditinjau manual.\n\n"
     )
     md_content = md_header + cleaned.strip() + "\n"
+    _hapus_cadangan_edit(out, "rapi")
     md_path.write_text(md_content, encoding="utf-8")
     log(f"AI rapikan: MD -> {Path(str(md_path)).name}")
     safe_stem = re.sub(r"[^\w\- ]", "", meta["source_name"]).strip()[:50] or "transkrip"
@@ -447,6 +448,12 @@ def generate_cleanup(output_dir: str, callbacks: dict = None, cancel_event=None)
     return result
 
 
+
+
+def _hapus_cadangan_edit(out: Path, kind: str) -> None:
+    """Hasil AI baru menggantikan versi yang pernah diedit; cadangan versi lama dibuang."""
+    from src.notulen.edit_ai import hapus_cadangan  # impor lambat: edit_ai mengimpor modul ini
+    hapus_cadangan(out, kind)
 
 
 def normalize_notulen_markdown(text: str) -> str:
@@ -514,6 +521,7 @@ def generate_notulen_docx(output_dir: str, callbacks: dict = None, cancel_event=
             stem = m.group(1)
         stem = re.sub(r"[^\w\- ]", "", stem).strip()[:50] or "notulen"
 
+        _hapus_cadangan_edit(out, "notulen")
         # DOCX dan PDF berbentuk Notula menurut Peraturan Rektor UGM Nomor 21 Tahun 2023 (Lampiran I butir 22).
         notula = render_notula.uraikan(notulen_isi, catatan=CATATAN_AI,
                                        unit=os.environ.get("PANDORA_KOP_UNIT", "").strip())
@@ -535,15 +543,19 @@ def generate_notulen_docx(output_dir: str, callbacks: dict = None, cancel_event=
         log(f"AI notulen: MD -> {Path(str(md_path)).name}")
 
         pdf_path = None
+        pdf_target = out / f"NotulenAI_{stem}.pdf"
         try:
             progress(90, "Merender PDF dengan Typst...")
-            pdf_path = render_notula.bentuk_pdf(notula, out / f"NotulenAI_{stem}.pdf")
+            pdf_path = render_notula.bentuk_pdf(notula, pdf_target)
             log(f"AI notulen: PDF -> {Path(str(pdf_path)).name}")
         except PerkakasTidakTersedia as exc:
             log(f"AI notulen: PDF dilewati ({exc})")
         except Exception as exc:  # PDF failure must not discard DOCX/MD/TXT outputs
             log(f"AI notulen: PDF gagal, output lain tetap tersedia ({exc})")
             pdf_path = None
+        if pdf_path is None:
+            # PDF dari notulen sebelumnya berisi versi lama; jangan dibiarkan terunduh.
+            pdf_target.unlink(missing_ok=True)
 
         _check_cancel(cancel_event)
 

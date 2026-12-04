@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#003b5c">
 <link rel="icon" type="image/svg+xml" href="static/assets/pandora-favicon.svg?v=20260929">
 <title>Pandora | Transcriber Audio UGM</title>
-<link rel="stylesheet" href="static/style.css?v=9987e61">
+<link rel="stylesheet" href="static/style.css?v=mobile1">
 <script>
 // Cegah kedipan halaman depan saat sesi login masih diperiksa: portal disembunyikan
 // sebentar, lalu dimunculkan kembali oleh app.js bila ternyata belum masuk.
@@ -218,7 +218,23 @@ setTimeout(function () {
                 <button id="btn-ai-notulen" class="btn btn-primary btn-small" data-for="ai" disabled>Buat notulensi rapat</button>
                 <button id="btn-ai-document" class="btn btn-primary btn-small" data-for="doc" disabled>Susun dokumen resmi</button>
               </div>
+              <div id="unclear-bar" class="unclear-bar hidden" role="status">
+                <span id="unclear-count"></span>
+                <span class="unclear-actions">
+                  <button id="btn-unclear-next" class="btn btn-ghost btn-small" type="button">Lompat ke berikutnya</button>
+                  <button id="btn-edit-ai" class="btn btn-primary btn-small hidden" type="button">Edit</button>
+                </span>
+              </div>
               <pre id="preview" class="preview" role="tabpanel" aria-live="polite" aria-label="Pratinjau hasil">Belum ada hasil transkripsi.</pre>
+              <div id="edit-panel" class="edit-panel hidden">
+                <textarea id="edit-area" class="edit-area" spellcheck="true" aria-label="Edit hasil AI"></textarea>
+                <div class="edit-actions">
+                  <button id="btn-edit-find" class="btn btn-ghost btn-small" type="button">Cari bagian tidak jelas</button>
+                  <button id="btn-edit-cancel" class="btn btn-ghost btn-small" type="button">Batal</button>
+                  <button id="btn-edit-save" class="btn btn-primary btn-small" type="button">Simpan perubahan</button>
+                </div>
+                <p id="edit-status" class="edit-status" role="status"></p>
+              </div>
               <div class="empty" id="result-empty">
                 <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#F0C766" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/></svg>
                 <b>Belum ada hasil transkripsi</b>
@@ -289,6 +305,6 @@ setTimeout(function () {
     </div>
   </form>
 </dialog>
-<script src="static/app.js?v=9987e61"></script>
+<script src="static/app.js?v=fe-audit1"></script>
 </body>
 </html>

@@ -283,6 +283,15 @@ details[open] > summary .chev { transform:rotate(180deg); }
 .download-label { margin-right:2px; color:var(--muted2); font-size:12px; font-weight:700; letter-spacing:.02em; }
 .download-group .btn-small { min-width:58px; }
 .preview { margin:0; width:100%; min-height:200px; max-height:560px; overflow:auto; padding:22px 24px; border:1px solid var(--line); border-radius:16px; background:#fff; color:var(--ink); font-family:inherit; font-size:16px; line-height:1.75; white-space:pre-wrap; word-break:break-word; text-wrap:pretty; }
+.unclear-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 10px; padding:8px 12px; border:1px solid #E8C25A; border-radius:12px; background:rgba(240,199,102,.18); font-size:13px; }
+.unclear-bar.hidden { display:none; }
+.unclear-actions { display:flex; gap:8px; align-items:center; }
+.edit-panel { display:flex; flex-direction:column; gap:10px; }
+.edit-panel.hidden { display:none; }
+.edit-area { width:100%; min-height:360px; max-height:560px; resize:vertical; padding:18px 20px; border:1px solid var(--line); border-radius:16px; background:#fff; color:var(--ink); font-family:inherit; font-size:15px; line-height:1.7; }
+.edit-actions { display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap; }
+.edit-status { margin:0; font-size:13px; color:var(--muted2); }
+.perlu-cek { background:rgba(240,199,102,.45); color:inherit; border-radius:4px; padding:0 2px; }
 .tabs-actions[data-active-tab="json"] ~ .preview { background:var(--navy); color:#CFE0F0; border-color:var(--navy); font-family:var(--mono); font-size:13px; line-height:1.7; }
 
 /* riwayat */
@@ -352,6 +361,10 @@ details[open] > summary .chev { transform:rotate(180deg); }
   .steps li.is-active .name { display:inline; }
   .h3 { font-size:22px; }
   .tab { flex:1 1 70px; padding:0 8px; }
+  .split { gap:20px; }
+  .drop { min-height:170px; padding:20px 16px; }
+  .drop .tags .more { display:none; }
+  .settings-card { padding-top:20px; border-top:1px solid var(--line); }
   .sec-head p { font-size:15px; }
 }
 @media (prefers-reduced-motion: reduce) { .chev, .prog .track i, .btn { transition:none; } html { scroll-behavior:auto; } }

@@ -57,10 +57,11 @@ def max_concurrent_transcribe() -> int:
 
 
 def queue_limits() -> dict[str, int]:
-    """Batas antrean: total yang menunggu, dan per pengguna (berjalan + menunggu)."""
+    """Batas antrean: total yang menunggu, per pengguna (berjalan + menunggu), dan job AI per pengguna."""
     return {
         "max_waiting": _env_limit("MAX_TRANSCRIBE_QUEUE", 20, 0, 200),
         "per_user": _env_limit("MAX_TRANSCRIBE_PER_USER", 2, 1, 20),
+        "ai_per_user": _env_limit("MAX_AI_PER_USER", 2, 1, 20),
     }
 
 

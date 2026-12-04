@@ -2,14 +2,24 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+function goToLogin() {
+  const next = `${window.location.pathname}${window.location.search}`;
+  window.location.assign(`api/auth/login?next=${encodeURIComponent(next)}`);
+}
 const apiFetch = async (resource, options = {}) => {
   const response = await fetch(resource, { ...options, credentials: "include" });
-  if (response.status === 401 && resource !== "api/auth/me" && resource !== "api/auth/login") {
-    const next = `${window.location.pathname}${window.location.search}`;
-    window.location.assign(`api/auth/login?next=${encodeURIComponent(next)}`);
-  }
+  if (response.status === 401 && resource !== "api/auth/me" && resource !== "api/auth/login") goToLogin();
   return response;
 };
+// Server baru memeriksa login setelah seluruh berkas diterima; cek sesi dulu
+// supaya rekaman besar tidak terunggah percuma saat sesi sudah habis.
+async function ensureSession() {
+  if (!authEnabled) return true;
+  const response = await apiFetch("api/auth/me");
+  if (response.status !== 401) return true;
+  goToLogin();
+  return false;
+}
 
 const dropzone = $("dropzone");
 const fileInput = $("file-input");
@@ -38,6 +48,17 @@ const progressLabel = $("progress-label");
 const statusText = $("status-text");
 const logEl = $("log");
 const previewEl = $("preview");
+const unclearBar = $("unclear-bar");
+const unclearCount = $("unclear-count");
+const btnUnclearNext = $("btn-unclear-next");
+const btnEditAi = $("btn-edit-ai");
+const editPanel = $("edit-panel");
+const editArea = $("edit-area");
+const editStatus = $("edit-status");
+const UNCLEAR_PATTERN = /\[tidak jelas[^\]]*\]/gi;
+let unclearIndex = -1;
+let editKind = null;
+let editOriginal = "";
 const historyEl = $("history");
 const supportedMediaExtensions = new Set([
   ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg",
@@ -52,6 +73,7 @@ let currentJobId = null;
 let currentJobKind = null;
 let eventSource = null;
 let sseEventCount = 0;
+let sseRetries = 0;
 let jobStatusTimer = null;
 let progressFloor = 0;
 let uploadRequest = null;
@@ -59,7 +81,17 @@ let running = false;
 let aiRunning = false;
 let aiReady = false;
 let actionControlsLocked = false;
+// Batal ditekan saat permintaan mulai masih di jalan: job yang terlanjur dibuat server ikut dibatalkan.
+let startCancelled = false;
 const queueNote = $("queue-note");
+
+function abandonedStart(job) {
+  if (!startCancelled) return false;
+  startCancelled = false;
+  apiFetch(`api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }).catch(() => {});
+  log(`Proses ${job.id} dihentikan karena dibatalkan sebelum dimulai.`);
+  return true;
+}
 
 // Info antrean: transkripsi baru tetap boleh dimulai saat server penuh; ia masuk daftar tunggu.
 async function refreshQueueStatus() {
@@ -102,10 +134,14 @@ function stopQueueStatusPolling() {
 function setActionControlsLocked(locked) {
   actionControlsLocked = locked;
   renderStepper();
+  historyEl.querySelectorAll(".history-open, .history-delete").forEach((button) => {
+    button.disabled = locked;
+    button.setAttribute("aria-disabled", locked ? "true" : "false");
+  });
   if (locked) stopQueueStatusPolling();
   else startQueueStatusPolling();
   const controls = [
-    btnTranscribe, btnAINotulen, btnAICleanup, btnAIDocument,
+    btnTranscribe, btnAINotulen, btnAICleanup, btnAIDocument, btnEditAi,
     btnDownloadTranscript, btnDownloadCleaned, btnDownloadMinutes,
     btnDownloadPdf, btnDownloadDocPdf, btnDownloadDocDocx,
   ];
@@ -266,9 +302,6 @@ dropzone.addEventListener("drop", (event) => {
   dropzone.classList.remove("dragover");
   if (event.dataTransfer.files.length) setFile(event.dataTransfer.files[0]);
 });
-fileInput.addEventListener("change", () => {
-  if (fileInput.files.length) setFile(fileInput.files[0]);
-});
 
 function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
@@ -316,6 +349,7 @@ function uploadFile(file) {
     });
     xhr.addEventListener("load", () => {
       uploadRequest = null;
+      if (xhr.status === 401) goToLogin();
       if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
       else reject(new Error((xhr.response && xhr.response.detail) || "Pengunggahan gagal"));
     });
@@ -342,8 +376,10 @@ function uploadFile(file) {
 // ── Upload + transcribe ──────────────────────────────────────────────
 btnTranscribe.addEventListener("click", async () => {
   if (!selectedFile || running || selectedFile.size > maxUploadBytes) return;
+  if (!(await closeEditForJob())) return;
   setActionControlsLocked(true);
   running = true;
+  startCancelled = false;
   currentJobId = null;
   currentJobKind = null;
   hideResume();
@@ -353,7 +389,9 @@ btnTranscribe.addEventListener("click", async () => {
   statusText.textContent = "Mengunggah berkas...";
   log("Mengunggah berkas ke server...");
   try {
+    if (!(await ensureSession())) return;
     const up = await uploadFile(selectedFile);
+    if (startCancelled) return;          // Batal ditekan tepat setelah unggahan selesai
     uploadedPath = up.path;
     setProgress(20, "Pengunggahan selesai. Menyiapkan transkripsi...");
     log(`Pengunggahan selesai: ${up.filename} (${formatBytes(up.size)})`);
@@ -368,6 +406,7 @@ btnTranscribe.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai transkripsi");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "transcribe";
     log(`Transkripsi dimulai: ${job.id} (model=${body.model}, bahasa=${body.language})`);
@@ -383,6 +422,7 @@ btnTranscribe.addEventListener("click", async () => {
       endJob();
       return;
     }
+    if (startCancelled) return;          // sudah dibatalkan pengguna; galat susulan tidak perlu ditampilkan
     // Upload gagal (timeout, koneksi putus, atau ditolak server): buka kunci tombol agar bisa dicoba lagi.
     setError(error.message);
     if (!currentJobId) endJob();
@@ -442,9 +482,10 @@ function stopJobStatusPolling() {
 
 function applyJobStatus(job) {
   if (!job || job.id !== currentJobId) return;
-  const rawProgress = Number(job.progress) || 0;
-  const percent = displayPercent(rawProgress);
-  advanceProgress(percent, job.message || "Proses sedang berjalan...");
+  // Job yang masih di memori server tidak membawa progress/message (SSE sudah mengirimnya);
+  // jangan timpa pesan seperti "Menunggu antrean · urutan 2" dengan teks bawaan.
+  if (job.progress === undefined && !job.message) return;
+  advanceProgress(displayPercent(Number(job.progress) || 0), job.message || "");
 }
 
 
@@ -478,8 +519,10 @@ function connectSSE(jobId, resume = false) {
     if (lipatan) lipatan.open = true;
   }
   eventSource = new EventSource(`api/jobs/${jobId}/stream?after=${sseEventCount}`);
+  if (!resume) sseRetries = 0;
   const on = (type, handler) => eventSource.addEventListener(type, (event) => {
     if (event.lastEventId) sseEventCount = Number(event.lastEventId) || sseEventCount;
+    sseRetries = 0;
     handler(event);
   });
   on("log", (event) => log(JSON.parse(event.data).message));
@@ -548,9 +591,23 @@ function connectSSE(jobId, resume = false) {
       eventSource = null;
     }
     statusText.textContent = "Koneksi progress tersambung ulang...";
-    window.setTimeout(() => {
+    // EventSource tidak bisa membaca status 401; cek lewat apiFetch, yang mengalihkan ke halaman masuk.
+    sseRetries += 1;
+    const delay = Math.min(2000 * sseRetries, 30000);
+    window.setTimeout(async () => {
+      if (!running || jobId !== currentJobId) return;
+      try {
+        const response = await apiFetch(`api/jobs/${encodeURIComponent(jobId)}`);
+        if (response.status === 401) return;
+        if (response.status === 404) {
+          setError("Proses ini tidak ditemukan lagi di server. Lihat hasilnya di riwayat.");
+          return;
+        }
+      } catch (error) {
+        // Server belum terjangkau: coba sambung lagi setelah jeda berikutnya.
+      }
       if (running && jobId === currentJobId) connectSSE(jobId, true);
-    }, 2000);
+    }, delay);
   };
 }
 
@@ -578,6 +635,8 @@ btnCancel.addEventListener("click", async () => {
   }
   if (running && !currentJobId) {
     // Belum ada job di server (misal sedang menyiapkan transkripsi): batalkan dari sisi browser.
+    // Bila server ternyata sempat membuat job, abandonedStart() membatalkannya begitu balasan tiba.
+    startCancelled = true;
     running = false;
     statusText.textContent = "Proses dibatalkan.";
     setError("Proses dibatalkan sebelum transkripsi dimulai.");
@@ -601,13 +660,15 @@ btnCancel.addEventListener("click", async () => {
   try {
     const response = await apiFetch(`api/jobs/${currentJobId}/cancel`, { method: "POST" });
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
 // ── Results ───────────────────────────────────────────────────────────
 function resetResult() {
   previewRequestId += 1;
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
   setCopyable("", "txt");
   renderStepper();
   previewEl.textContent = "Belum ada hasil transkripsi.";
@@ -683,13 +744,26 @@ async function loadResult(outputDir, metadata, initialTab = "txt") {
     log(`   Segmen: ${metadata.segment_count || "-"} · durasi proses: ${metadata.duration_s || "-"} detik · durasi audio: ${metadata.audio_duration_s || "-"} detik`);
   }
   await showTab(initialTab);
-  refreshHistory();
+  await syncResultFiles();
+}
+// Daftar berkas hasil yang aktif diambil ulang dari server, lalu tombol unduh disesuaikan.
+async function syncResultFiles() {
+  const folder = resultFiles;
+  if (!folder) return;
+  await refreshHistory();
+  if (resultFiles !== folder) return;
+  const item = historyItems.find((entry) => entry.name === folder);
+  if (!item) return;                 // riwayat gagal dimuat: biarkan tombol apa adanya
+  currentResultFiles = item.files || [];
+  syncDownloadLinks(currentResultFiles, folder);
 }
 
 document.querySelectorAll(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => showTab(tab.dataset.tab));
+  tab.addEventListener("click", async () => {
+    if (await confirmLeaveEdit()) showTab(tab.dataset.tab);
+  });
 });
-document.querySelector(".tabs").addEventListener("keydown", (event) => {
+document.querySelector(".tabs").addEventListener("keydown", async (event) => {
   if (!event.target.matches('[role="tab"]')) return;
   const tabs = [...document.querySelectorAll('[role="tab"]')];
   const current = tabs.indexOf(event.target);
@@ -699,6 +773,7 @@ document.querySelector(".tabs").addEventListener("keydown", (event) => {
         : event.key === "End" ? tabs.length - 1 : current;
   if (next !== current) {
     event.preventDefault();
+    if (!(await confirmLeaveEdit())) return;
     tabs[next].focus();
     showTab(tabs[next].dataset.tab);
   }
@@ -753,8 +828,152 @@ btnCopy.addEventListener("click", async () => {
   }, 1800);
 });
 
+// Sorot setiap "[tidak jelas…]" di pratinjau dan hitung jumlahnya; teks lain tetap apa adanya.
+function setPreviewMarked(text) {
+  previewEl.replaceChildren();
+  let last = 0;
+  let count = 0;
+  for (const match of text.matchAll(UNCLEAR_PATTERN)) {
+    previewEl.append(text.slice(last, match.index));
+    const mark = document.createElement("mark");
+    mark.className = "perlu-cek";
+    mark.textContent = match[0];
+    previewEl.append(mark);
+    last = match.index + match[0].length;
+    count += 1;
+  }
+  previewEl.append(text.slice(last));
+  unclearIndex = -1;
+  unclearCount.textContent = count === 0
+    ? "Tidak ada bagian yang ditandai AI"
+    : count === 1 ? "1 bagian perlu dicek" : `${count} bagian perlu dicek`;
+  btnUnclearNext.disabled = count === 0;
+  unclearBar.classList.remove("hidden");
+  return count;
+}
+function lompatBagianTidakJelas() {
+  const marks = previewEl.querySelectorAll("mark.perlu-cek");
+  if (!marks.length) return;
+  unclearIndex = (unclearIndex + 1) % marks.length;
+  marks[unclearIndex].scrollIntoView({ block: "center", behavior: "smooth" });
+}
+btnUnclearNext.addEventListener("click", lompatBagianTidakJelas);
+
+// Edit hasil AI (notulensi dan transkrip rapi) sebelum diunduh.
+function editKindForTab(tab) {
+  return tab === "ai" ? "notulen" : tab === "cleaned" ? "rapi" : null;
+}
+function tutupEdit() {
+  editPanel.classList.add("hidden");
+  previewEl.classList.remove("hidden");
+  editKind = null;
+  editOriginal = "";
+}
+function editDirty() {
+  return !!editKind && !editPanel.classList.contains("hidden") && editArea.value !== editOriginal;
+}
+// Dipanggil sebelum tindakan yang menutup editor; false = pengguna memilih tetap mengedit.
+async function confirmLeaveEdit() {
+  if (!editDirty()) return true;
+  const buang = await confirmDialog({
+    title: "Buang perubahan yang belum disimpan?",
+    message: "Isi yang Anda ubah di editor belum disimpan dan akan hilang.",
+    confirmLabel: "Buang perubahan",
+    cancelLabel: "Kembali mengedit",
+    tone: "peringatan",
+  });
+  if (buang) tutupEdit();
+  return buang;
+}
+// Seperti confirmLeaveEdit, tetapi editor selalu ditutup bila boleh lanjut (dipakai sebelum memulai job).
+async function closeEditForJob() {
+  if (!(await confirmLeaveEdit())) return false;
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
+  return true;
+}
+async function bukaEdit() {
+  const tab = $("result-actions").dataset.activeTab;
+  const kind = editKindForTab(tab);
+  if (!kind || !resultFiles) return;
+  editStatus.textContent = "Memuat isi untuk diedit...";
+  previewEl.classList.add("hidden");
+  editPanel.classList.remove("hidden");
+  try {
+    const folder = resultFiles;
+    const response = await apiFetch(`api/history/${encodeURIComponent(folder)}/edit/${kind}`);
+    const data = await response.json().catch(() => ({}));
+    // Pengguna sudah pindah tab atau hasil selagi isi dimuat: jangan buka editor untuk hasil lain.
+    if ($("result-actions").dataset.activeTab !== tab || resultFiles !== folder
+        || editPanel.classList.contains("hidden")) return;
+    if (!response.ok) throw new Error(data.detail || "tidak dapat dimuat");
+    editKind = kind;
+    editArea.value = data.isi;
+    editOriginal = editArea.value;
+    editStatus.textContent = data.sudah_diedit
+      ? "Sudah pernah diedit. Versi AI asli tetap tersimpan."
+      : "Versi AI asli akan dicadangkan sebelum perubahan pertama disimpan.";
+    editArea.focus();
+  } catch (error) {
+    tutupEdit();
+    previewEl.textContent = `Gagal membuka editor: ${error.message}`;
+    unclearBar.classList.add("hidden");
+  }
+}
+const btnEditSave = $("btn-edit-save");
+async function simpanEdit() {
+  if (!editKind || !resultFiles || btnEditSave.disabled) return;
+  const tab = $("result-actions").dataset.activeTab;
+  editStatus.textContent = "Menyimpan dan membuat ulang DOCX/PDF...";
+  btnEditSave.disabled = true;      // klik ganda tidak mengirim dua simpanan
+  try {
+    const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/edit/${editKind}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isi: editArea.value }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "gagal menyimpan");
+    const kind = editKind;
+    tutupEdit();
+    await showTab(tab);
+    await syncResultFiles();        // PDF bisa hilang bila gagal dibuat ulang; tombol unduh mengikuti
+    const pdfAda = (data.berkas || []).some((name) => name.endsWith(".pdf"));
+    statusText.textContent = kind === "notulen" && !pdfAda
+      ? "Perubahan disimpan. DOCX dibuat ulang; PDF belum bisa dibuat, gunakan DOCX."
+      : "Perubahan disimpan. Berkas unduhan sudah dibuat ulang.";
+  } catch (error) {
+    editStatus.textContent = `Belum tersimpan: ${error.message}`;
+  } finally {
+    btnEditSave.disabled = false;
+  }
+}
+function cariBagianDiEditor() {
+  const teks = editArea.value;
+  const pola = /\[tidak jelas[^\]]*\]/gi;
+  pola.lastIndex = editArea.selectionEnd;
+  let match = pola.exec(teks);
+  if (!match) {
+    pola.lastIndex = 0;
+    match = pola.exec(teks);
+  }
+  if (!match) {
+    editStatus.textContent = "Tidak ada bagian yang ditandai AI.";
+    return;
+  }
+  editArea.focus();
+  editArea.setSelectionRange(match.index, match.index + match[0].length);
+}
+btnEditAi.addEventListener("click", bukaEdit);
+btnEditSave.addEventListener("click", simpanEdit);
+$("btn-edit-cancel").addEventListener("click", async () => {
+  if (await confirmLeaveEdit()) tutupEdit();
+});
+$("btn-edit-find").addEventListener("click", cariBagianDiEditor);
+
 async function showTab(tab) {
   setCopyable("", tab);
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
+  btnEditAi.classList.toggle("hidden", !editKindForTab(tab));
   document.querySelectorAll(".tab").forEach((item) => {
     const active = item.dataset.tab === tab;
     item.classList.toggle("active", active);
@@ -766,7 +985,14 @@ async function showTab(tab) {
   if (!resultFiles) return;
   const requestId = ++previewRequestId;
   const setPreview = (text) => {
-    if (requestId === previewRequestId) previewEl.textContent = text;
+    if (requestId === previewRequestId) {
+      previewEl.textContent = text;
+      unclearBar.classList.add("hidden");
+    }
+  };
+  // Hasil AI: bagian "[tidak jelas]" disorot dan bisa dilompati satu per satu.
+  const setMarked = (text) => {
+    if (requestId === previewRequestId) setPreviewMarked(text);
   };
   setPreview("Memuat hasil...");
   if (tab === "ai") {
@@ -777,7 +1003,7 @@ async function showTab(tab) {
         return;
       }
       const data = await response.json();
-      setPreview(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
+      setMarked(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
     } catch (error) { setPreview(`Gagal memuat hasil: ${error.message}`); }
     return;
   }
@@ -789,7 +1015,7 @@ async function showTab(tab) {
         const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/file/dokumen_${jenis}.md`);
         if (!response.ok) continue;
         const data = await response.json();
-        setPreview(data.content);
+        setMarked(data.content);
         return;
       }
       setPreview(empty);
@@ -804,7 +1030,7 @@ async function showTab(tab) {
         return;
       }
       const data = await response.json();
-      setPreview(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
+      setMarked(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
     } catch (error) { setPreview(`Gagal memuat hasil: ${error.message}`); }
     return;
   }
@@ -835,10 +1061,12 @@ async function confirmRegenerate(kind) {
 
 btnAICleanup.addEventListener("click", async () => {
   if (!currentResultPath || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   if (hasResultFile("transkrip_rapi_ai.md") && !(await confirmRegenerate("transkrip rapi"))) return;
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_cleanup";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -855,22 +1083,26 @@ btnAICleanup.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai perapian transkrip AI");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_cleanup";
     log(`Perapian transkrip AI dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
 btnAINotulen.addEventListener("click", async () => {
   if (!currentResultPath || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   if (hasResultFile("notulen_ai.md") && !(await confirmRegenerate("notulensi rapat"))) return;
   aiRunning = true;
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_notulen";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -887,12 +1119,14 @@ btnAINotulen.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai notulensi rapat AI");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_notulen";
     log(`Notulensi rapat AI dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 // ── Notulensi dari berkas teks (.txt / .md) ──────────────────────────
@@ -926,10 +1160,12 @@ setInterval(syncTextButton, 1500);
 btnTextNotulen.addEventListener("click", async () => {
   const file = textInput.files && textInput.files[0];
   if (!file || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   aiRunning = true;
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_notulen";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -945,6 +1181,7 @@ btnTextNotulen.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai notulensi dari berkas teks");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_notulen";
     textInput.value = "";
@@ -952,7 +1189,8 @@ btnTextNotulen.addEventListener("click", async () => {
     log(`Notulensi rapat AI dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
@@ -981,6 +1219,7 @@ $("doc-cancel").addEventListener("click", () => docDialog.close());
 
 btnAIDocument.addEventListener("click", async () => {
   if (!currentResultPath || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   try {
     if (!docTypes) {
       const response = await apiFetch("api/documents/types");
@@ -995,7 +1234,8 @@ btnAIDocument.addEventListener("click", async () => {
     }
     docDialog.showModal();
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
@@ -1008,6 +1248,7 @@ $("doc-form").addEventListener("submit", async (event) => {
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_document";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -1024,12 +1265,14 @@ $("doc-form").addEventListener("submit", async (event) => {
       throw new Error(error.detail || "Gagal memulai penyusunan dokumen resmi");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_document";
     log(`Penyusunan dokumen resmi dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
@@ -1200,23 +1443,33 @@ function renderHistoryList() {
   });
 }
 
+let historyLoaded = false;
+let historyRenderKey = "";
 async function refreshHistory() {
   historyEl.setAttribute("aria-busy", "true");
-  setHistoryState("Memuat riwayat...");
+  // Status "memuat" hanya saat pertama; pembaruan berkala tidak mengosongkan daftar,
+  // supaya posisi gulir dan fokus keyboard tidak hilang.
+  if (!historyLoaded) setHistoryState("Memuat riwayat...");
   try {
     const response = await apiFetch("api/history");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     historyItems = (await response.json()).items || [];
-    renderHistoryList();
+    historyLoaded = true;
+    const key = JSON.stringify([historyItems, running, selectedHistoryName]);
+    if (key !== historyRenderKey) {
+      historyRenderKey = key;
+      renderHistoryList();
+    }
   } catch (error) {
-    showHistoryError("Riwayat gagal dimuat. Coba lagi.");
+    if (!historyLoaded) showHistoryError("Riwayat gagal dimuat. Coba lagi.");
   } finally {
     historyEl.setAttribute("aria-busy", "false");
   }
 }
 $("history-search").addEventListener("input", (event) => { historyQuery = event.target.value; renderHistoryList(); });
 
-function selectHistoryItem(item, li) {
+async function selectHistoryItem(item, li) {
+  if (!(await confirmLeaveEdit())) return;
   window.setTimeout(renderStepper, 0);
   scrollToResults();
   document.querySelectorAll(".history li").forEach((entry) => entry.classList.remove("active"));
@@ -1250,6 +1503,7 @@ function setHistoryState(message, stateClass = "") {
 }
 
 function showHistoryError(message) {
+  historyRenderKey = "";            // pembaruan berikutnya menggambar ulang daftar
   setHistoryState(message, "error");
   const retry = document.createElement("button");
   retry.className = "btn btn-text history-retry";
@@ -1381,8 +1635,12 @@ async function recoverActiveJob() {
     const response = await apiFetch("api/jobs/active");
     if (!response.ok) return;
     const data = await response.json();
-    const job = (data.items || [])[0];
-    if (!job || !["pending", "running"].includes(job.status)) return;
+    const activeItems = (data.items || []).filter((item) => ["pending", "running"].includes(item.status));
+    const job = activeItems[0];
+    if (!job) return;
+    if (activeItems.length > 1) {
+      log(`Ada ${activeItems.length - 1} proses lain yang masih berjalan. Hasilnya muncul di riwayat setelah selesai.`);
+    }
     currentJobId = job.id;
     currentJobKind = job.kind || "transcribe";
     running = true;
@@ -1424,6 +1682,12 @@ checkAuth().then((authenticated) => {
 setInterval(() => {
   if (!$("dashboard-shell").classList.contains("hidden")) refreshHistory();
 }, 15000);
-window.addEventListener("beforeunload", () => {
+window.addEventListener("beforeunload", (event) => {
+  if (editDirty()) {
+    // Browser menampilkan peringatan bawaannya sendiri; teksnya tidak bisa diatur.
+    event.preventDefault();
+    event.returnValue = "";
+    return;
+  }
   if (eventSource) eventSource.close();
 });
