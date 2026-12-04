@@ -336,6 +336,11 @@ function setFile(file) {
 }
 
 const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+// Nama dan istilah dari pengguna: rujukan ejaan untuk Rapi AI dan notulensi hasil rekaman ini.
+function istilahValue() {
+  const field = $("istilah");
+  return field ? field.value.trim().slice(0, 2000) : "";
+}
 
 function uploadFile(file, onProgress = null) {
   return new Promise((resolve, reject) => {
@@ -510,7 +515,7 @@ async function startBatch() {
   } catch (error) {
     batchParallel = 2;
   }
-  batchSettings = { model: $("model").value, language: $("language").value };
+  batchSettings = { model: $("model").value, language: $("language").value, istilah: istilahValue() };
   batchFiles.forEach((item) => Object.assign(item, { state: "menunggu", percent: 0, path: null, jobId: null, folder: null, error: "" }));
   batchRunning = true;
   batchStopped = false;
@@ -722,7 +727,7 @@ btnTranscribe.addEventListener("click", async () => {
     uploadedPath = up.path;
     setProgress(20, "Pengunggahan selesai. Menyiapkan transkripsi...");
     log(`Pengunggahan selesai: ${up.filename} (${formatBytes(up.size)})`);
-    const body = { audio_path: uploadedPath, model: $("model").value, language: $("language").value };
+    const body = { audio_path: uploadedPath, model: $("model").value, language: $("language").value, istilah: istilahValue() };
     const response = await apiFetch("api/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1513,6 +1518,7 @@ btnTextNotulen.addEventListener("click", async () => {
   try {
     const form = new FormData();
     form.append("file", file);
+    form.append("istilah", istilahValue());
     const response = await apiFetch("api/notulen/from-text", { method: "POST", body: form });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));

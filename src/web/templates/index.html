@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#003b5c">
 <link rel="icon" type="image/svg+xml" href="static/assets/pandora-favicon.svg?v=20260929">
 <title>Pandora | Transcriber Audio UGM</title>
-<link rel="stylesheet" href="static/style.css?v=batch1">
+<link rel="stylesheet" href="static/style.css?v=istilah1">
 <script>
 // Cegah kedipan halaman depan saat sesi login masih diperiksa: portal disembunyikan
 // sebentar, lalu dimunculkan kembali oleh app.js bila ternyata belum masuk.
@@ -141,6 +141,11 @@ setTimeout(function () {
                     <option value="id">Bahasa Indonesia</option>
                     <option value="en">Bahasa Inggris</option>
                   </select>
+                </div>
+                <div class="field">
+                  <label for="istilah">Nama dan istilah dalam rekaman <span class="opsional">(opsional)</span></label>
+                  <textarea id="istilah" rows="2" maxlength="2000" placeholder="Contoh: Prof. Wahyuni, LPPM, RKAT 2027" aria-describedby="istilah-hint"></textarea>
+                  <span class="hint" id="istilah-hint">Pisahkan dengan koma. AI memakainya sebagai rujukan ejaan saat merapikan transkrip dan menyusun notulensi.</span>
                 </div>
                 <div class="actions">
                   <button id="btn-transcribe" class="btn btn-primary btn-lg" disabled aria-describedby="start-hint">Mulai transkripsi</button>
@@ -306,6 +311,6 @@ setTimeout(function () {
     </div>
   </form>
 </dialog>
-<script src="static/app.js?v=batch1"></script>
+<script src="static/app.js?v=istilah1"></script>
 </body>
 </html>

@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
@@ -28,6 +28,7 @@ from src.core.engine import TranscribeEngine
 from src.notulen.ai_generator import check_ai_router
 from src.utils.ai_notice import CATATAN_TRANSKRIP
 from src.utils.retention import retention_days
+from src.utils.istilah import bersihkan_istilah_rekaman, simpan_istilah_rekaman
 from src.utils.config import load_config, save_config, transcription_runtime
 from src.utils.ffmpeg_checker import check_ffmpeg
 from src.utils.paths import HASIL_DIR, list_history, result_dir_for, upload_dir_for
@@ -348,6 +349,9 @@ def start_transcribe(body: dict, _user: dict = Depends(get_current_user)):
         "with_md": False,
         "output_dir": TranscribeEngine.reserve_folder(Path(audio_path).stem, output_dir),
     }
+    istilah = bersihkan_istilah_rekaman(body.get("istilah"))
+    if istilah:
+        config["istilah"] = istilah   # disimpan ke folder hasil saat transkripsi selesai
 
     try:
         save_config({"model": model, "language": language,
@@ -505,7 +509,8 @@ def _decode_text_upload(data: bytes) -> str:
 
 
 @app.post("/api/notulen/from-text")
-async def notulen_from_text(file: UploadFile = File(...), _user: dict = Depends(get_current_user)):
+async def notulen_from_text(file: UploadFile = File(...), istilah: str = Form(""),
+                            _user: dict = Depends(get_current_user)):
     """Unggah transkrip teks (.txt/.md) lalu susun notulen AI darinya."""
     if not AI_ENABLED:
         raise HTTPException(503, "Fitur AI notulen dimatikan di server ini (AI_ENABLED=false)")
@@ -526,6 +531,7 @@ async def notulen_from_text(file: UploadFile = File(...), _user: dict = Depends(
     folder = Path(TranscribeEngine.reserve_folder(stem_, output_root))
     try:
         (folder / "transkrip.txt").write_text(text + "\n", encoding="utf-8")
+        simpan_istilah_rekaman(folder, bersihkan_istilah_rekaman(istilah))
         with _ai_job_errors():
             job = jobs.create_ai(str(folder), owner_id=_owner_id(_user), notulis=nama_pencatat(_user))
     except BaseException:

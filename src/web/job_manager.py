@@ -26,6 +26,7 @@ from pathlib import Path
 
 from src.utils.config import max_concurrent_transcribe, queue_limits
 from src.utils.paths import UPLOAD_DIR
+from src.utils.istilah import simpan_istilah_rekaman
 from src.web import job_store
 
 HEARTBEAT_SECONDS = 15
@@ -434,6 +435,12 @@ class JobManager:
         def on_finished(out_dir, metadata):
             job.output_dir = out_dir
             job.metadata = metadata
+            if job.config.get("istilah"):
+                # Rujukan ejaan untuk Rapi AI dan notulen yang dibuat nanti dari hasil ini.
+                try:
+                    simpan_istilah_rekaman(out_dir, job.config["istilah"])
+                except OSError as exc:
+                    job.events.put({"type": "log", "message": f"Peringatan: daftar istilah tidak tersimpan ({exc})"})
             job.events.put({"type": "finished", "output_dir": Path(out_dir).name,
                             "metadata": metadata})
 

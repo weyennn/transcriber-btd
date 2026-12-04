@@ -33,6 +33,7 @@ from src.core.engine import CancelledError
 from src.pandora_documents import notula as render_notula
 from src.pandora_documents import render as render_naskah
 from src.pandora_documents.render import PerkakasTidakTersedia
+from src.utils.istilah import baca_istilah_global, baca_istilah_rekaman, blok_istilah
 from src.utils.ai_notice import CATATAN_AI, aturan_terjemahan
 
 AI_BASE_URL = os.environ.get("TRANSCRIBE_AI_BASE_URL", "http://localhost:20128/v1")
@@ -186,7 +187,9 @@ def load_transcript(output_dir: str) -> tuple:
     txt = out / "transkrip.txt"
     js = out / "transkrip.json"
 
-    meta = {"source_name": out.name, "audio_duration": None, "language": None}
+    meta = {"source_name": out.name, "audio_duration": None, "language": None,
+            # Rujukan ejaan: istilah yang diisi pengguna untuk rekaman ini, lalu daftar global lembaga.
+            "istilah": baca_istilah_rekaman(out), "istilah_global": baca_istilah_global()}
 
     # JSON dibaca juga saat TXT ada: durasi audio hanya tercatat di sana.
     data = None
@@ -242,6 +245,8 @@ def build_prompt(full_text: str, meta: dict) -> tuple:
     terjemahan = f"\n   {terjemahan}" if terjemahan else ""
     dur_str = meta["audio_duration"] if meta["audio_duration"] is not None else "tidak diketahui"
     trunc_note = "CATATAN: transkrip asli lebih panjang dari batas, hanya bagian awal yang dikirim.\n" if truncated else ""
+    rujukan = blok_istilah(meta.get("istilah") or [], meta.get("istilah_global") or [])
+    rujukan = f"{rujukan}\n\n" if rujukan else ""
 
     user = f"""Ubahlah transkrip rapat berikut menjadi notulen yang rapi, terstruktur, dan jelas.
 
@@ -278,7 +283,7 @@ ATURAN:
 5. Ringkas poin penting — jangan menyalin seluruh transkrip kata demi kata.
 6. Format output Markdown ringan: # untuk judul, ##/### untuk bagian, - untuk poin, tabel untuk action items. Jangan menulis penjelasan di luar isi notulen.
 
-Informasi berkas:
+{rujukan}Informasi berkas:
 - Nama berkas audio: {meta['source_name']}
 - Durasi audio: {dur_str} detik
 {trunc_note}=== MULAI TRANSKRIP ===
@@ -333,7 +338,7 @@ YANG DIBERSIHKAN
 2. Awal kalimat yang terputus lalu diulang pembicara: pakai versi yang diselesaikan.
 3. Artefak Whisper: kalimat atau frasa yang sama berulang beruntun tiga kali atau lebih ditulis sekali; kalimat khas yang muncul saat hening atau musik dan jelas bukan bagian pembicaraan (misalnya "Terima kasih telah menonton", "Jangan lupa subscribe", "Subtitle oleh ...", "Sampai jumpa di video berikutnya") dihapus. Bila ragu kalimat itu benar-benar diucapkan, biarkan.
 4. Tanda baca, huruf kapital, serta pembagian kalimat dan paragraf.
-5. Salah dengar yang pasti dari konteks, misalnya ejaan keliru yang maksudnya jelas ("mengunakan" menjadi "menggunakan") atau singkatan lembaga yang lazim. Bila ada lebih dari satu kemungkinan, biarkan bentuk aslinya dan tambahkan [tidak jelas] sesudahnya. Ejaan nama orang tidak diubah, kecuali ejaan yang benar muncul jelas di bagian lain transkrip.
+5. Salah dengar yang pasti dari konteks, misalnya ejaan keliru yang maksudnya jelas ("mengunakan" menjadi "menggunakan") atau singkatan lembaga yang lazim. Bila ada lebih dari satu kemungkinan, biarkan bentuk aslinya dan tambahkan [tidak jelas] sesudahnya. Ejaan nama orang tidak diubah, kecuali ejaan yang benar muncul jelas di bagian lain transkrip atau di daftar istilah.
 
 YANG DIPERTAHANKAN
 6. Pilihan kata, gaya bicara, dan susunan kalimat pembicara. Jangan mengganti kata informal atau kata daerah dengan bahasa baku, jangan menerjemahkan istilah asing atau campuran Indonesia-Inggris, dan jangan menyusun ulang kalimat lisan menjadi bahasa tulis.
@@ -390,6 +395,9 @@ def build_cleanup_prompt(full_text: str, meta: dict, part: tuple | None = None,
             "melewatkan bagian mana pun; rapikan seluruh teks kalimat demi kalimat."
         )
     hint = CLEANUP_CONTEXT_HINT.get(context, "Pakai label pembicara hanya bila pergantiannya jelas.")
+    rujukan = blok_istilah(meta.get("istilah") or [], meta.get("istilah_global") or [])
+    if rujukan:
+        catatan.append(rujukan)
     blok_catatan = ("\n" + "\n".join(catatan) + "\n") if catatan else ""
     system = CLEANUP_SYSTEM
     user = f"""Rapikan transkrip berikut menjadi clean verbatim sesuai aturan.
