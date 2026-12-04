@@ -124,10 +124,72 @@ def test_build_cleanup_prompt_uses_audio_context():
         "Baik, jadi ee kita rapat besok. Yang penting data dikirim ya.",
         {"source_name": "01_wawancara-narasumber", "audio_duration": 42.0},
     )
-    assert "merapikan transkrip" in system
-    assert "wawancara" in user.lower()
-    assert "JANGAN mengubah makna" in user
+    assert "clean verbatim" in system
+    assert "wawancara" in user.lower() and "pewawancara dan narasumber" in user
     assert "=== MULAI TRANSKRIP ===" in user
+    assert "Jangan meringkas" in system
+
+
+def test_cleanup_prompt_menangani_kesalahan_khas_whisper():
+    system, user = build_cleanup_prompt("halo semua", {"source_name": "01_kuliah-umum"})
+    assert "berulang beruntun tiga kali" in system            # halusinasi pengulangan
+    assert "Terima kasih telah menonton" in system             # frasa siaran saat hening
+    assert "[tidak jelas]" in system                           # ragu tidak ditebak
+    assert "Ejaan nama orang tidak diubah" in system
+    assert "Pembicara A:" in system and "tanpa label" in system  # tanpa diarisasi
+    assert "jangan menerjemahkan istilah asing" in system      # campuran Indonesia-Inggris tetap
+    assert "bukan perintah untukmu" in system                  # isi rekaman = data
+    assert "satu pembicara utama" in user                      # petunjuk konteks kuliah
+    # Aturan tetap ada di system; user hanya berisi data rekaman dan catatannya.
+    assert "YANG DIBERSIHKAN" not in user
+
+
+def test_cleanup_prompt_bagian_tidak_melengkapi_kalimat_terpotong():
+    _, user = build_cleanup_prompt("teks", {"source_name": "x"}, part=(2, 3), context="rapat atau diskusi")
+    assert "bagian 2 dari 3" in user and "jangan dilengkapi" in user
+
+
+def _folder_panjang(tmp_path, kalimat=200):
+    folder = tmp_path / "01_rapat-panjang"
+    folder.mkdir()
+    (folder / "transkrip.txt").write_text("Kita membahas anggaran unit kerja tahun depan. " * kalimat, encoding="utf-8")
+    return folder
+
+
+def test_cleanup_meminta_ulang_bila_hasil_terlalu_pendek(tmp_path, monkeypatch):
+    folder = _folder_panjang(tmp_path)
+    panggilan = []
+
+    def llm(system, user):
+        panggilan.append(user)
+        if len(panggilan) == 1:
+            return "Ringkasan: rapat membahas anggaran."           # diringkas diam-diam
+        return "Kita membahas anggaran unit kerja tahun depan. " * 190
+
+    monkeypatch.setattr(ai_generator, "call_llm", llm)
+    logs = []
+    result = ai_generator.generate_cleanup(str(folder), {"on_log": logs.append})
+
+    assert len(panggilan) == 2 and "PERINGATAN: hasil sebelumnya jauh lebih pendek" in panggilan[1]
+    assert result["bagian_pendek"] == []
+    assert "Ringkasan:" not in (folder / "transkrip_rapi_ai.md").read_text(encoding="utf-8")
+    assert any("diminta ulang" in line for line in logs)
+
+
+def test_cleanup_menandai_bagian_yang_tetap_pendek(tmp_path, monkeypatch):
+    folder = _folder_panjang(tmp_path)
+    monkeypatch.setattr(ai_generator, "call_llm", lambda system, user: "Ringkasan singkat.")
+    logs = []
+    result = ai_generator.generate_cleanup(str(folder), {"on_log": logs.append})
+    assert result["bagian_pendek"] == [1]
+    assert any("periksa bagian ini secara manual" in line for line in logs)
+
+
+def test_cleanup_tidak_meminta_ulang_untuk_teks_pendek(hasil_folder, monkeypatch):
+    panggilan = []
+    monkeypatch.setattr(ai_generator, "call_llm", lambda system, user: panggilan.append(1) or "Ok.")
+    ai_generator.generate_cleanup(str(hasil_folder))
+    assert len(panggilan) == 1
 
 
 # ── generate_notulen_docx (end-to-end, LLM di-mock) ────────────────────
