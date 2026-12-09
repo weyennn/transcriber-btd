@@ -228,7 +228,7 @@ def env(_user: dict = Depends(get_current_user)):
     ff = check_ffmpeg()
     model_cached = TranscribeEngine.is_model_cached("medium")
     # Alamat layanan, nama model, dan ada-tidaknya kunci TIDAK dikirim ke browser; hanya status siap.
-    router = check_ai_router() if AI_ENABLED else {
+    router = check_ai_router(pakai_cache=True) if AI_ENABLED else {
         "reachable": False,
         "ok": False,
         "status_code": None,
@@ -773,6 +773,7 @@ def history_file(folder_name: str, file_name: str, download: bool = False, _user
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             if fpath.suffix.lower() == ".docx"
             else "application/pdf" if fpath.suffix.lower() == ".pdf"
+            else "application/json" if fpath.suffix.lower() == ".json"
             else "text/plain; charset=utf-8"
         )
         return FileResponse(fpath, filename=fpath.name, media_type=media_type, headers=NO_STORE)

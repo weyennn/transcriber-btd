@@ -33,6 +33,8 @@ const btnAINotulen = $("btn-ai-notulen");
 const btnAICleanup = $("btn-ai-cleanup");
 const btnDownloadTranscript = $("btn-download-transcript");
 const btnDownloadCleaned = $("btn-download-cleaned");
+const btnDownloadTxt = $("btn-download-txt");
+const btnDownloadJson = $("btn-download-json");
 const btnDownloadMinutes = $("btn-download-minutes");
 const btnAIDocument = $("btn-ai-document");
 const btnDownloadDocPdf = $("btn-download-doc-pdf");
@@ -142,7 +144,7 @@ function setActionControlsLocked(locked) {
   else startQueueStatusPolling();
   const controls = [
     btnTranscribe, btnAINotulen, btnAICleanup, btnAIDocument, btnEditAi,
-    btnDownloadTranscript, btnDownloadCleaned, btnDownloadMinutes,
+    btnDownloadTranscript, btnDownloadTxt, btnDownloadJson, btnDownloadCleaned, btnDownloadMinutes,
     btnDownloadPdf, btnDownloadDocPdf, btnDownloadDocDocx,
   ];
   controls.forEach((control) => {
@@ -1018,6 +1020,8 @@ function resetResult() {
   $("result-actions").hidden = true;
   btnDownloadTranscript.classList.add("hidden");
   btnDownloadCleaned.classList.add("hidden");
+  btnDownloadTxt.classList.add("hidden");
+  btnDownloadJson.classList.add("hidden");
   btnDownloadMinutes.classList.add("hidden");
   btnDownloadPdf.classList.add("hidden");
   [btnDownloadDocPdf, btnDownloadDocDocx].forEach((button) => button.classList.add("hidden"));
@@ -1066,6 +1070,8 @@ function syncDownloadLinks(files, folderName) {
     else button.classList.add("hidden");
   };
   const find = (prefix, extension) => names.find((file) => file.startsWith(prefix) && file.toLowerCase().endsWith(extension));
+  link(names.includes("transkrip.txt") ? "transkrip.txt" : null, btnDownloadTxt);
+  link(names.includes("transkrip.json") ? "transkrip.json" : null, btnDownloadJson);
   link(find("TranskripRapiAI_", ".docx"), btnDownloadCleaned);
   link(find("NotulenAI_", ".docx"), btnDownloadMinutes);
   link(find("NotulenAI_", ".pdf"), btnDownloadPdf);

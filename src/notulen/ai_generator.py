@@ -60,8 +60,25 @@ def ai_config() -> dict:
     return {"base_url": AI_BASE_URL, "model": AI_MODEL, "key_set": bool(AI_API_KEY)}
 
 
-def check_ai_router(timeout: float = 2.0) -> dict:
-    """Probe endpoint model router tanpa mengirim isi transkrip."""
+_ROUTER_CACHE = {"waktu": 0.0, "hasil": None}
+ROUTER_CACHE_DETIK = 60.0
+
+
+def check_ai_router(timeout: float = 10.0, pakai_cache: bool = False) -> dict:
+    """Probe endpoint model router tanpa mengirim isi transkrip.
+
+    /models di router bisa butuh 1-4 detik, jadi batasnya 10 detik. Dengan pakai_cache,
+    hasil sukses dipakai ulang 60 detik agar satu probe lambat tidak mematikan tombol AI.
+    """
+    if pakai_cache and _ROUTER_CACHE["hasil"] and time.monotonic() - _ROUTER_CACHE["waktu"] < ROUTER_CACHE_DETIK:
+        return _ROUTER_CACHE["hasil"]
+    hasil = _probe_ai_router(timeout)
+    if pakai_cache and hasil["ok"]:
+        _ROUTER_CACHE.update(waktu=time.monotonic(), hasil=hasil)
+    return hasil
+
+
+def _probe_ai_router(timeout: float) -> dict:
     url = f"{AI_BASE_URL.rstrip('/')}/models"
     try:
         with httpx.Client(timeout=timeout) as client:
