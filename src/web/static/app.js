@@ -2,14 +2,24 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+function goToLogin() {
+  const next = `${window.location.pathname}${window.location.search}`;
+  window.location.assign(`api/auth/login?next=${encodeURIComponent(next)}`);
+}
 const apiFetch = async (resource, options = {}) => {
   const response = await fetch(resource, { ...options, credentials: "include" });
-  if (response.status === 401 && resource !== "api/auth/me" && resource !== "api/auth/login") {
-    const next = `${window.location.pathname}${window.location.search}`;
-    window.location.assign(`api/auth/login?next=${encodeURIComponent(next)}`);
-  }
+  if (response.status === 401 && resource !== "api/auth/me" && resource !== "api/auth/login") goToLogin();
   return response;
 };
+// Server baru memeriksa login setelah seluruh berkas diterima; cek sesi dulu
+// supaya rekaman besar tidak terunggah percuma saat sesi sudah habis.
+async function ensureSession() {
+  if (!authEnabled) return true;
+  const response = await apiFetch("api/auth/me");
+  if (response.status !== 401) return true;
+  goToLogin();
+  return false;
+}
 
 const dropzone = $("dropzone");
 const fileInput = $("file-input");
@@ -23,6 +33,8 @@ const btnAINotulen = $("btn-ai-notulen");
 const btnAICleanup = $("btn-ai-cleanup");
 const btnDownloadTranscript = $("btn-download-transcript");
 const btnDownloadCleaned = $("btn-download-cleaned");
+const btnDownloadTxt = $("btn-download-txt");
+const btnDownloadJson = $("btn-download-json");
 const btnDownloadMinutes = $("btn-download-minutes");
 const btnAIDocument = $("btn-ai-document");
 const btnDownloadDocPdf = $("btn-download-doc-pdf");
@@ -38,6 +50,17 @@ const progressLabel = $("progress-label");
 const statusText = $("status-text");
 const logEl = $("log");
 const previewEl = $("preview");
+const unclearBar = $("unclear-bar");
+const unclearCount = $("unclear-count");
+const btnUnclearNext = $("btn-unclear-next");
+const btnEditAi = $("btn-edit-ai");
+const editPanel = $("edit-panel");
+const editArea = $("edit-area");
+const editStatus = $("edit-status");
+const UNCLEAR_PATTERN = /\[tidak jelas[^\]]*\]/gi;
+let unclearIndex = -1;
+let editKind = null;
+let editOriginal = "";
 const historyEl = $("history");
 const supportedMediaExtensions = new Set([
   ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg",
@@ -52,6 +75,7 @@ let currentJobId = null;
 let currentJobKind = null;
 let eventSource = null;
 let sseEventCount = 0;
+let sseRetries = 0;
 let jobStatusTimer = null;
 let progressFloor = 0;
 let uploadRequest = null;
@@ -59,7 +83,17 @@ let running = false;
 let aiRunning = false;
 let aiReady = false;
 let actionControlsLocked = false;
+// Batal ditekan saat permintaan mulai masih di jalan: job yang terlanjur dibuat server ikut dibatalkan.
+let startCancelled = false;
 const queueNote = $("queue-note");
+
+function abandonedStart(job) {
+  if (!startCancelled) return false;
+  startCancelled = false;
+  apiFetch(`api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }).catch(() => {});
+  log(`Proses ${job.id} dihentikan karena dibatalkan sebelum dimulai.`);
+  return true;
+}
 
 // Info antrean: transkripsi baru tetap boleh dimulai saat server penuh; ia masuk daftar tunggu.
 async function refreshQueueStatus() {
@@ -102,11 +136,15 @@ function stopQueueStatusPolling() {
 function setActionControlsLocked(locked) {
   actionControlsLocked = locked;
   renderStepper();
+  historyEl.querySelectorAll(".history-open, .history-delete").forEach((button) => {
+    button.disabled = locked;
+    button.setAttribute("aria-disabled", locked ? "true" : "false");
+  });
   if (locked) stopQueueStatusPolling();
   else startQueueStatusPolling();
   const controls = [
-    btnTranscribe, btnAINotulen, btnAICleanup, btnAIDocument,
-    btnDownloadTranscript, btnDownloadCleaned, btnDownloadMinutes,
+    btnTranscribe, btnAINotulen, btnAICleanup, btnAIDocument, btnEditAi,
+    btnDownloadTranscript, btnDownloadTxt, btnDownloadJson, btnDownloadCleaned, btnDownloadMinutes,
     btnDownloadPdf, btnDownloadDocPdf, btnDownloadDocDocx,
   ];
   controls.forEach((control) => {
@@ -239,13 +277,15 @@ async function checkEnv() {
 
 // ── Drop zone / file picker ──────────────────────────────────────────
 function handleSelectedInputFile() {
-  if (fileInput.files && fileInput.files.length) setFile(fileInput.files[0]);
+  if (fileInput.files && fileInput.files.length) setFiles(fileInput.files);
 }
 
 function clearSelectedFile() {
   if (running) return;
   selectedFile = null;
   uploadedPath = null;
+  batchFiles = [];
+  renderBatchList();
   fileInput.value = "";
   renderStepper();
   $("file-info").classList.add("hidden");
@@ -264,10 +304,7 @@ dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover
 dropzone.addEventListener("drop", (event) => {
   event.preventDefault();
   dropzone.classList.remove("dragover");
-  if (event.dataTransfer.files.length) setFile(event.dataTransfer.files[0]);
-});
-fileInput.addEventListener("change", () => {
-  if (fileInput.files.length) setFile(fileInput.files[0]);
+  if (event.dataTransfer.files.length) setFiles(event.dataTransfer.files);
 });
 
 function formatBytes(bytes) {
@@ -301,8 +338,13 @@ function setFile(file) {
 }
 
 const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+// Nama dan istilah dari pengguna: rujukan ejaan untuk Rapi AI dan notulensi hasil rekaman ini.
+function istilahValue() {
+  const field = $("istilah");
+  return field ? field.value.trim().slice(0, 2000) : "";
+}
 
-function uploadFile(file) {
+function uploadFile(file, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     uploadRequest = xhr;
@@ -312,10 +354,12 @@ function uploadFile(file) {
     xhr.upload.addEventListener("progress", (event) => {
       if (!event.lengthComputable) return;
       const ratio = event.loaded / event.total;
-      setProgress(Math.round(ratio * 20), `Mengunggah berkas... ${Math.round(ratio * 100)}%`);
+      if (onProgress) onProgress(ratio);
+      else setProgress(Math.round(ratio * 20), `Mengunggah berkas... ${Math.round(ratio * 100)}%`);
     });
     xhr.addEventListener("load", () => {
       uploadRequest = null;
+      if (xhr.status === 401) goToLogin();
       if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
       else reject(new Error((xhr.response && xhr.response.detail) || "Pengunggahan gagal"));
     });
@@ -339,11 +383,337 @@ function uploadFile(file) {
   });
 }
 
-// ── Upload + transcribe ──────────────────────────────────────────────
-btnTranscribe.addEventListener("click", async () => {
-  if (!selectedFile || running || selectedFile.size > maxUploadBytes) return;
+
+// ── Antrean beberapa rekaman ─────────────────────────────────────────
+// Berkas diunggah satu per satu dari browser. Paling banyak `batchParallel` transkripsi
+// (batas per pengguna di server) aktif bersamaan; sisanya menunggu di browser.
+const MAX_BATCH_FILES = 10;
+const BATCH_POLL_MS = 3000;
+const BATCH_RETRY_MS = 15000;
+const BATCH_LABEL = {
+  menunggu: "Menunggu", mengunggah: "Mengunggah", antre: "Antre di server",
+  diproses: "Diproses", selesai: "Selesai", gagal: "Gagal", dibatalkan: "Dibatalkan",
+};
+const BATCH_FINAL = new Set(["selesai", "gagal", "dibatalkan"]);
+let batchFiles = [];          // [{file, state, percent, path, jobId, folder, error, message}]
+let batchRunning = false;
+let batchStopped = false;
+let batchUploading = false;
+let batchTimer = null;
+let batchTickBusy = false;
+let batchRetryAt = 0;
+let batchParallel = 2;
+let batchSettings = null;
+
+function fileRejectReason(file) {
+  const ext = file.name.includes(".") ? `.${file.name.split(".").pop().toLowerCase()}` : "";
+  if (!supportedMediaExtensions.has(ext)) return `format ${ext || "tanpa ekstensi"} tidak didukung`;
+  if (file.size > maxUploadBytes) return `ukuran ${formatBytes(file.size)} melebihi batas ${formatBytes(maxUploadBytes)}`;
+  return "";
+}
+
+function setFiles(fileList) {
+  if (batchRunning) {
+    log("Antrean rekaman masih berjalan. Pilih berkas baru setelah selesai.", "err");
+    return;
+  }
+  const files = [...fileList];
+  if (files.length === 1) {
+    batchFiles = [];
+    renderBatchList();
+    setFile(files[0]);
+    return;
+  }
+  const valid = [];
+  files.forEach((file) => {
+    const reason = fileRejectReason(file);
+    if (reason) log(`Berkas ${file.name} dilewati: ${reason}.`, "err");
+    else valid.push(file);
+  });
+  if (valid.length > MAX_BATCH_FILES) {
+    log(`Paling banyak ${MAX_BATCH_FILES} rekaman sekali proses; ${valid.length - MAX_BATCH_FILES} berkas terakhir tidak diambil.`, "err");
+    valid.length = MAX_BATCH_FILES;
+  }
+  batchFiles = [];
+  renderBatchList();
+  if (valid.length <= 1) {
+    if (valid.length === 1) setFile(valid[0]);
+    else clearSelectedFile();
+    return;
+  }
+  batchFiles = valid.map((file) => ({ file, state: "menunggu", percent: 0 }));
+  showBatchSelection();
+  log(`${valid.length} rekaman dipilih. Rekaman akan diunggah dan diproses berurutan.`);
+}
+
+function showBatchSelection() {
+  selectedFile = batchFiles.length ? batchFiles[0].file : null;
+  uploadedPath = null;
+  const total = batchFiles.reduce((sum, item) => sum + item.file.size, 0);
+  $("file-name").textContent = `${batchFiles.length} rekaman`;
+  $("file-meta").textContent = `dipilih · total ${formatBytes(total)}`;
+  $("file-info").classList.remove("hidden");
+  renderBatchList();
+  renderStepper();
+  btnTranscribe.disabled = running;
+  statusText.textContent = `${batchFiles.length} rekaman siap diproses.`;
+}
+
+function renderBatchList() {
+  const list = $("batch-list");
+  list.replaceChildren();
+  list.classList.toggle("hidden", batchFiles.length < 2);
+  batchFiles.forEach((item, index) => {
+    const li = document.createElement("li");
+    li.className = `batch-item is-${item.state}`;
+    const name = document.createElement("span");
+    name.className = "bname";
+    name.textContent = item.file.name;
+    name.title = item.file.name;
+    const state = document.createElement("span");
+    state.className = "bstate";
+    const withPercent = ["mengunggah", "diproses"].includes(item.state);
+    state.textContent = withPercent ? `${BATCH_LABEL[item.state]} ${item.percent || 0}%` : BATCH_LABEL[item.state];
+    state.title = item.error || item.message || "";
+    li.append(name, state);
+    if (!batchRunning && item.state === "menunggu") {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bdel";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `Hapus ${item.file.name} dari daftar`);
+      remove.addEventListener("click", () => {
+        batchFiles.splice(index, 1);
+        if (batchFiles.length === 1) {
+          const sisa = batchFiles[0].file;
+          batchFiles = [];
+          renderBatchList();
+          setFile(sisa);
+        } else {
+          showBatchSelection();
+        }
+      });
+      li.append(remove);
+    }
+    list.appendChild(li);
+  });
+}
+
+function updateBatchProgress() {
+  const total = batchFiles.length;
+  if (!total) return;
+  const sum = batchFiles.reduce((acc, item) => acc + (BATCH_FINAL.has(item.state) ? 100 : item.percent || 0), 0);
+  const done = batchFiles.filter((item) => BATCH_FINAL.has(item.state)).length;
+  setProgress(Math.round(sum / total), `${done} dari ${total} rekaman selesai diproses`);
+}
+
+async function startBatch() {
+  if (running || batchFiles.length < 2) return;
+  if (!(await closeEditForJob())) return;
+  if (!(await ensureSession())) return;
+  try {
+    const response = await apiFetch("api/jobs/worker-status");
+    if (response.ok) batchParallel = Math.max(1, Number((await response.json()).per_user) || 2);
+  } catch (error) {
+    batchParallel = 2;
+  }
+  batchSettings = { model: $("model").value, language: $("language").value, istilah: istilahValue() };
+  batchFiles.forEach((item) => Object.assign(item, { state: "menunggu", percent: 0, path: null, jobId: null, folder: null, error: "" }));
+  batchRunning = true;
+  batchStopped = false;
+  batchRetryAt = 0;
   setActionControlsLocked(true);
   running = true;
+  startCancelled = false;
+  currentJobId = null;
+  currentJobKind = "transcribe";
+  hideResume();
+  btnCancel.disabled = false;
+  resetResult();
+  setProgress(0, `Memproses ${batchFiles.length} rekaman...`);
+  const lipatan = logEl.closest("details");
+  if (lipatan) lipatan.open = true;
+  log(`Antrean ${batchFiles.length} rekaman dimulai (model=${batchSettings.model}, bahasa=${batchSettings.language}). `
+    + `Paling banyak ${batchParallel} diproses bersamaan.`);
+  renderBatchList();
+  batchTimer = window.setInterval(batchTick, BATCH_POLL_MS);
+  batchTick();
+}
+
+async function batchTick() {
+  if (!batchRunning || batchTickBusy) return;
+  batchTickBusy = true;
+  try {
+    await pollBatchJobs();
+    if (!batchStopped) startNextBatchItem();
+    updateBatchProgress();
+    renderBatchList();
+    const unfinished = batchFiles.some((item) => !BATCH_FINAL.has(item.state));
+    if (!unfinished && !batchUploading) finishBatch();
+  } finally {
+    batchTickBusy = false;
+  }
+}
+
+async function pollBatchJobs() {
+  const active = batchFiles.filter((item) => item.jobId && ["antre", "diproses"].includes(item.state));
+  await Promise.all(active.map(async (item) => {
+    try {
+      const response = await apiFetch(`api/jobs/${encodeURIComponent(item.jobId)}`);
+      if (response.status === 404) {
+        setBatchState(item, "gagal", "Proses tidak ditemukan lagi di server");
+        return;
+      }
+      if (!response.ok) return;
+      applyBatchJob(item, await response.json());
+    } catch (error) {
+      // Gangguan sesaat: dicek lagi pada putaran berikutnya.
+    }
+  }));
+}
+
+function applyBatchJob(item, job) {
+  if (job.status === "pending" || job.status === "running") {
+    item.percent = 20 + Math.round((Number(job.progress) || 0) * 0.8);
+    item.message = job.message || "";
+    setBatchState(item, job.status === "running" ? "diproses" : "antre");
+  } else if (job.status === "done") {
+    item.percent = 100;
+    item.folder = job.output_dir ? String(job.output_dir).split(/[\\/]/).pop() : null;
+    setBatchState(item, "selesai");
+  } else if (job.status === "cancelled") {
+    setBatchState(item, "dibatalkan");
+  } else {
+    setBatchState(item, "gagal", job.error || job.message || "Proses gagal");
+  }
+}
+
+function setBatchState(item, state, error = "") {
+  if (item.state === state) return;
+  item.state = state;
+  if (error) item.error = error;
+  const name = item.file.name;
+  if (state === "selesai") log(`Selesai: ${name}${item.folder ? ` → ${item.folder}` : ""}`);
+  else if (state === "gagal") log(`Gagal: ${name}. ${item.error || ""}`.trim(), "err");
+  else if (state === "dibatalkan") log(`Dibatalkan: ${name}`);
+  else if (state === "diproses") log(`Diproses: ${name}`);
+  if (BATCH_FINAL.has(state)) refreshHistory();
+}
+
+function startNextBatchItem() {
+  if (batchUploading || Date.now() < batchRetryAt) return;
+  const active = batchFiles.filter((item) => ["antre", "diproses"].includes(item.state)).length;
+  if (active >= batchParallel) return;
+  const item = batchFiles.find((entry) => entry.state === "menunggu");
+  if (!item) return;
+  batchUploading = true;
+  submitBatchItem(item).finally(() => {
+    batchUploading = false;
+    batchTick();
+  });
+}
+
+async function submitBatchItem(item) {
+  try {
+    if (!item.path) {
+      item.state = "mengunggah";
+      item.percent = 0;
+      renderBatchList();
+      const up = await uploadFile(item.file, (ratio) => {
+        item.percent = Math.round(ratio * 20);
+        updateBatchProgress();
+        renderBatchList();
+      });
+      item.path = up.path;
+      item.percent = 20;
+      log(`Pengunggahan selesai: ${up.filename} (${formatBytes(up.size)})`);
+    }
+    if (batchStopped) {
+      setBatchState(item, "dibatalkan");
+      return;
+    }
+    const response = await apiFetch("api/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ audio_path: item.path, ...batchSettings }),
+    });
+    if (response.status === 429) {
+      // Batas per pengguna atau antrean server penuh (mis. ada proses dari tab lain):
+      // tunggu lalu coba lagi tanpa mengunggah ulang.
+      const error = await response.json().catch(() => ({}));
+      item.state = "menunggu";
+      batchRetryAt = Date.now() + BATCH_RETRY_MS;
+      log(`${item.file.name}: ${error.detail || "server sedang penuh."} Dicoba lagi otomatis.`);
+      return;
+    }
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.detail || "Gagal memulai transkripsi");
+    }
+    const job = await response.json();
+    item.jobId = job.id;
+    if (batchStopped) {
+      apiFetch(`api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }).catch(() => {});
+      setBatchState(item, "dibatalkan");
+      return;
+    }
+    item.message = job.queue_position > 0 ? `Menunggu antrean · urutan ${job.queue_position}` : "";
+    log(`Transkripsi dimulai: ${item.file.name} (${job.id})`);
+    setBatchState(item, job.queue_position > 0 ? "antre" : "diproses");
+  } catch (error) {
+    if (error.name === "AbortError") setBatchState(item, "dibatalkan");
+    else setBatchState(item, "gagal", error.message);
+  }
+}
+
+function cancelBatch() {
+  batchStopped = true;
+  btnCancel.disabled = true;
+  statusText.textContent = "Membatalkan antrean...";
+  if (uploadRequest) uploadRequest.abort();
+  batchFiles.forEach((item) => {
+    if (item.state === "menunggu") setBatchState(item, "dibatalkan");
+    else if (item.jobId && ["antre", "diproses"].includes(item.state)) {
+      apiFetch(`api/jobs/${encodeURIComponent(item.jobId)}/cancel`, { method: "POST" }).catch(() => {});
+    }
+  });
+  batchTick();
+}
+
+function finishBatch() {
+  if (batchTimer) window.clearInterval(batchTimer);
+  batchTimer = null;
+  batchRunning = false;
+  const count = (state) => batchFiles.filter((item) => item.state === state).length;
+  const ok = count("selesai");
+  const summary = [`${ok} berhasil`, count("gagal") && `${count("gagal")} gagal`,
+    count("dibatalkan") && `${count("dibatalkan")} dibatalkan`].filter(Boolean).join(", ");
+  // Daftar tetap tampil sebagai laporan; pilihan dikosongkan agar tidak terkirim ulang.
+  selectedFile = null;
+  fileInput.value = "";
+  $("file-name").textContent = `${batchFiles.length} rekaman`;
+  $("file-meta").textContent = summary;
+  endJob();
+  setProgress(ok ? 100 : 0, "");
+  const judul = batchStopped ? "Antrean dihentikan" : "Antrean selesai";
+  statusText.textContent = `${judul}: ${summary}.`;
+  log(`${judul}: ${summary}.`);
+  renderBatchList();
+  const first = batchFiles.find((item) => item.state === "selesai" && item.folder);
+  if (first) loadResult(first.folder, null, "txt");
+}
+
+// ── Upload + transcribe ──────────────────────────────────────────────
+btnTranscribe.addEventListener("click", async () => {
+  if (batchFiles.length >= 2) {
+    await startBatch();
+    return;
+  }
+  if (!selectedFile || running || selectedFile.size > maxUploadBytes) return;
+  if (!(await closeEditForJob())) return;
+  setActionControlsLocked(true);
+  running = true;
+  startCancelled = false;
   currentJobId = null;
   currentJobKind = null;
   hideResume();
@@ -353,11 +723,13 @@ btnTranscribe.addEventListener("click", async () => {
   statusText.textContent = "Mengunggah berkas...";
   log("Mengunggah berkas ke server...");
   try {
+    if (!(await ensureSession())) return;
     const up = await uploadFile(selectedFile);
+    if (startCancelled) return;          // Batal ditekan tepat setelah unggahan selesai
     uploadedPath = up.path;
     setProgress(20, "Pengunggahan selesai. Menyiapkan transkripsi...");
     log(`Pengunggahan selesai: ${up.filename} (${formatBytes(up.size)})`);
-    const body = { audio_path: uploadedPath, model: $("model").value, language: $("language").value };
+    const body = { audio_path: uploadedPath, model: $("model").value, language: $("language").value, istilah: istilahValue() };
     const response = await apiFetch("api/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -368,6 +740,7 @@ btnTranscribe.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai transkripsi");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "transcribe";
     log(`Transkripsi dimulai: ${job.id} (model=${body.model}, bahasa=${body.language})`);
@@ -383,6 +756,7 @@ btnTranscribe.addEventListener("click", async () => {
       endJob();
       return;
     }
+    if (startCancelled) return;          // sudah dibatalkan pengguna; galat susulan tidak perlu ditampilkan
     // Upload gagal (timeout, koneksi putus, atau ditolak server): buka kunci tombol agar bisa dicoba lagi.
     setError(error.message);
     if (!currentJobId) endJob();
@@ -442,9 +816,10 @@ function stopJobStatusPolling() {
 
 function applyJobStatus(job) {
   if (!job || job.id !== currentJobId) return;
-  const rawProgress = Number(job.progress) || 0;
-  const percent = displayPercent(rawProgress);
-  advanceProgress(percent, job.message || "Proses sedang berjalan...");
+  // Job yang masih di memori server tidak membawa progress/message (SSE sudah mengirimnya);
+  // jangan timpa pesan seperti "Menunggu antrean · urutan 2" dengan teks bawaan.
+  if (job.progress === undefined && !job.message) return;
+  advanceProgress(displayPercent(Number(job.progress) || 0), job.message || "");
 }
 
 
@@ -478,8 +853,10 @@ function connectSSE(jobId, resume = false) {
     if (lipatan) lipatan.open = true;
   }
   eventSource = new EventSource(`api/jobs/${jobId}/stream?after=${sseEventCount}`);
+  if (!resume) sseRetries = 0;
   const on = (type, handler) => eventSource.addEventListener(type, (event) => {
     if (event.lastEventId) sseEventCount = Number(event.lastEventId) || sseEventCount;
+    sseRetries = 0;
     handler(event);
   });
   on("log", (event) => log(JSON.parse(event.data).message));
@@ -548,9 +925,23 @@ function connectSSE(jobId, resume = false) {
       eventSource = null;
     }
     statusText.textContent = "Koneksi progress tersambung ulang...";
-    window.setTimeout(() => {
+    // EventSource tidak bisa membaca status 401; cek lewat apiFetch, yang mengalihkan ke halaman masuk.
+    sseRetries += 1;
+    const delay = Math.min(2000 * sseRetries, 30000);
+    window.setTimeout(async () => {
+      if (!running || jobId !== currentJobId) return;
+      try {
+        const response = await apiFetch(`api/jobs/${encodeURIComponent(jobId)}`);
+        if (response.status === 401) return;
+        if (response.status === 404) {
+          setError("Proses ini tidak ditemukan lagi di server. Lihat hasilnya di riwayat.");
+          return;
+        }
+      } catch (error) {
+        // Server belum terjangkau: coba sambung lagi setelah jeda berikutnya.
+      }
       if (running && jobId === currentJobId) connectSSE(jobId, true);
-    }, 2000);
+    }, delay);
   };
 }
 
@@ -571,6 +962,17 @@ function endJob() {
 
 // ── Cancel ───────────────────────────────────────────────────────────
 btnCancel.addEventListener("click", async () => {
+  if (batchRunning) {
+    const yakin = await confirmDialog({
+      title: "Batalkan antrean ini?",
+      message: "Rekaman yang sedang diproses dihentikan dan yang belum diunggah tidak akan diproses. Rekaman yang sudah selesai tetap ada di riwayat.",
+      confirmLabel: "Ya, batalkan semua",
+      cancelLabel: "Lanjutkan proses",
+      tone: "peringatan",
+    });
+    if (yakin && batchRunning) cancelBatch();
+    return;
+  }
   if (uploadRequest) {
     statusText.textContent = "Membatalkan pengunggahan...";
     uploadRequest.abort();
@@ -578,6 +980,8 @@ btnCancel.addEventListener("click", async () => {
   }
   if (running && !currentJobId) {
     // Belum ada job di server (misal sedang menyiapkan transkripsi): batalkan dari sisi browser.
+    // Bila server ternyata sempat membuat job, abandonedStart() membatalkannya begitu balasan tiba.
+    startCancelled = true;
     running = false;
     statusText.textContent = "Proses dibatalkan.";
     setError("Proses dibatalkan sebelum transkripsi dimulai.");
@@ -601,19 +1005,23 @@ btnCancel.addEventListener("click", async () => {
   try {
     const response = await apiFetch(`api/jobs/${currentJobId}/cancel`, { method: "POST" });
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
 // ── Results ───────────────────────────────────────────────────────────
 function resetResult() {
   previewRequestId += 1;
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
   setCopyable("", "txt");
   renderStepper();
   previewEl.textContent = "Belum ada hasil transkripsi.";
   $("result-actions").hidden = true;
   btnDownloadTranscript.classList.add("hidden");
   btnDownloadCleaned.classList.add("hidden");
+  btnDownloadTxt.classList.add("hidden");
+  btnDownloadJson.classList.add("hidden");
   btnDownloadMinutes.classList.add("hidden");
   btnDownloadPdf.classList.add("hidden");
   [btnDownloadDocPdf, btnDownloadDocDocx].forEach((button) => button.classList.add("hidden"));
@@ -662,6 +1070,8 @@ function syncDownloadLinks(files, folderName) {
     else button.classList.add("hidden");
   };
   const find = (prefix, extension) => names.find((file) => file.startsWith(prefix) && file.toLowerCase().endsWith(extension));
+  link(names.includes("transkrip.txt") ? "transkrip.txt" : null, btnDownloadTxt);
+  link(names.includes("transkrip.json") ? "transkrip.json" : null, btnDownloadJson);
   link(find("TranskripRapiAI_", ".docx"), btnDownloadCleaned);
   link(find("NotulenAI_", ".docx"), btnDownloadMinutes);
   link(find("NotulenAI_", ".pdf"), btnDownloadPdf);
@@ -683,13 +1093,26 @@ async function loadResult(outputDir, metadata, initialTab = "txt") {
     log(`   Segmen: ${metadata.segment_count || "-"} · durasi proses: ${metadata.duration_s || "-"} detik · durasi audio: ${metadata.audio_duration_s || "-"} detik`);
   }
   await showTab(initialTab);
-  refreshHistory();
+  await syncResultFiles();
+}
+// Daftar berkas hasil yang aktif diambil ulang dari server, lalu tombol unduh disesuaikan.
+async function syncResultFiles() {
+  const folder = resultFiles;
+  if (!folder) return;
+  await refreshHistory();
+  if (resultFiles !== folder) return;
+  const item = historyItems.find((entry) => entry.name === folder);
+  if (!item) return;                 // riwayat gagal dimuat: biarkan tombol apa adanya
+  currentResultFiles = item.files || [];
+  syncDownloadLinks(currentResultFiles, folder);
 }
 
 document.querySelectorAll(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => showTab(tab.dataset.tab));
+  tab.addEventListener("click", async () => {
+    if (await confirmLeaveEdit()) showTab(tab.dataset.tab);
+  });
 });
-document.querySelector(".tabs").addEventListener("keydown", (event) => {
+document.querySelector(".tabs").addEventListener("keydown", async (event) => {
   if (!event.target.matches('[role="tab"]')) return;
   const tabs = [...document.querySelectorAll('[role="tab"]')];
   const current = tabs.indexOf(event.target);
@@ -699,6 +1122,7 @@ document.querySelector(".tabs").addEventListener("keydown", (event) => {
         : event.key === "End" ? tabs.length - 1 : current;
   if (next !== current) {
     event.preventDefault();
+    if (!(await confirmLeaveEdit())) return;
     tabs[next].focus();
     showTab(tabs[next].dataset.tab);
   }
@@ -753,8 +1177,152 @@ btnCopy.addEventListener("click", async () => {
   }, 1800);
 });
 
+// Sorot setiap "[tidak jelas…]" di pratinjau dan hitung jumlahnya; teks lain tetap apa adanya.
+function setPreviewMarked(text) {
+  previewEl.replaceChildren();
+  let last = 0;
+  let count = 0;
+  for (const match of text.matchAll(UNCLEAR_PATTERN)) {
+    previewEl.append(text.slice(last, match.index));
+    const mark = document.createElement("mark");
+    mark.className = "perlu-cek";
+    mark.textContent = match[0];
+    previewEl.append(mark);
+    last = match.index + match[0].length;
+    count += 1;
+  }
+  previewEl.append(text.slice(last));
+  unclearIndex = -1;
+  unclearCount.textContent = count === 0
+    ? "Tidak ada bagian yang ditandai AI"
+    : count === 1 ? "1 bagian perlu dicek" : `${count} bagian perlu dicek`;
+  btnUnclearNext.disabled = count === 0;
+  unclearBar.classList.remove("hidden");
+  return count;
+}
+function lompatBagianTidakJelas() {
+  const marks = previewEl.querySelectorAll("mark.perlu-cek");
+  if (!marks.length) return;
+  unclearIndex = (unclearIndex + 1) % marks.length;
+  marks[unclearIndex].scrollIntoView({ block: "center", behavior: "smooth" });
+}
+btnUnclearNext.addEventListener("click", lompatBagianTidakJelas);
+
+// Edit hasil AI (notulensi dan transkrip rapi) sebelum diunduh.
+function editKindForTab(tab) {
+  return tab === "ai" ? "notulen" : tab === "cleaned" ? "rapi" : null;
+}
+function tutupEdit() {
+  editPanel.classList.add("hidden");
+  previewEl.classList.remove("hidden");
+  editKind = null;
+  editOriginal = "";
+}
+function editDirty() {
+  return !!editKind && !editPanel.classList.contains("hidden") && editArea.value !== editOriginal;
+}
+// Dipanggil sebelum tindakan yang menutup editor; false = pengguna memilih tetap mengedit.
+async function confirmLeaveEdit() {
+  if (!editDirty()) return true;
+  const buang = await confirmDialog({
+    title: "Buang perubahan yang belum disimpan?",
+    message: "Isi yang Anda ubah di editor belum disimpan dan akan hilang.",
+    confirmLabel: "Buang perubahan",
+    cancelLabel: "Kembali mengedit",
+    tone: "peringatan",
+  });
+  if (buang) tutupEdit();
+  return buang;
+}
+// Seperti confirmLeaveEdit, tetapi editor selalu ditutup bila boleh lanjut (dipakai sebelum memulai job).
+async function closeEditForJob() {
+  if (!(await confirmLeaveEdit())) return false;
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
+  return true;
+}
+async function bukaEdit() {
+  const tab = $("result-actions").dataset.activeTab;
+  const kind = editKindForTab(tab);
+  if (!kind || !resultFiles) return;
+  editStatus.textContent = "Memuat isi untuk diedit...";
+  previewEl.classList.add("hidden");
+  editPanel.classList.remove("hidden");
+  try {
+    const folder = resultFiles;
+    const response = await apiFetch(`api/history/${encodeURIComponent(folder)}/edit/${kind}`);
+    const data = await response.json().catch(() => ({}));
+    // Pengguna sudah pindah tab atau hasil selagi isi dimuat: jangan buka editor untuk hasil lain.
+    if ($("result-actions").dataset.activeTab !== tab || resultFiles !== folder
+        || editPanel.classList.contains("hidden")) return;
+    if (!response.ok) throw new Error(data.detail || "tidak dapat dimuat");
+    editKind = kind;
+    editArea.value = data.isi;
+    editOriginal = editArea.value;
+    editStatus.textContent = data.sudah_diedit
+      ? "Sudah pernah diedit. Versi AI asli tetap tersimpan."
+      : "Versi AI asli akan dicadangkan sebelum perubahan pertama disimpan.";
+    editArea.focus();
+  } catch (error) {
+    tutupEdit();
+    previewEl.textContent = `Gagal membuka editor: ${error.message}`;
+    unclearBar.classList.add("hidden");
+  }
+}
+const btnEditSave = $("btn-edit-save");
+async function simpanEdit() {
+  if (!editKind || !resultFiles || btnEditSave.disabled) return;
+  const tab = $("result-actions").dataset.activeTab;
+  editStatus.textContent = "Menyimpan dan membuat ulang DOCX/PDF...";
+  btnEditSave.disabled = true;      // klik ganda tidak mengirim dua simpanan
+  try {
+    const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/edit/${editKind}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isi: editArea.value }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "gagal menyimpan");
+    const kind = editKind;
+    tutupEdit();
+    await showTab(tab);
+    await syncResultFiles();        // PDF bisa hilang bila gagal dibuat ulang; tombol unduh mengikuti
+    const pdfAda = (data.berkas || []).some((name) => name.endsWith(".pdf"));
+    statusText.textContent = kind === "notulen" && !pdfAda
+      ? "Perubahan disimpan. DOCX dibuat ulang; PDF belum bisa dibuat, gunakan DOCX."
+      : "Perubahan disimpan. Berkas unduhan sudah dibuat ulang.";
+  } catch (error) {
+    editStatus.textContent = `Belum tersimpan: ${error.message}`;
+  } finally {
+    btnEditSave.disabled = false;
+  }
+}
+function cariBagianDiEditor() {
+  const teks = editArea.value;
+  const pola = /\[tidak jelas[^\]]*\]/gi;
+  pola.lastIndex = editArea.selectionEnd;
+  let match = pola.exec(teks);
+  if (!match) {
+    pola.lastIndex = 0;
+    match = pola.exec(teks);
+  }
+  if (!match) {
+    editStatus.textContent = "Tidak ada bagian yang ditandai AI.";
+    return;
+  }
+  editArea.focus();
+  editArea.setSelectionRange(match.index, match.index + match[0].length);
+}
+btnEditAi.addEventListener("click", bukaEdit);
+btnEditSave.addEventListener("click", simpanEdit);
+$("btn-edit-cancel").addEventListener("click", async () => {
+  if (await confirmLeaveEdit()) tutupEdit();
+});
+$("btn-edit-find").addEventListener("click", cariBagianDiEditor);
+
 async function showTab(tab) {
   setCopyable("", tab);
+  if (!editPanel.classList.contains("hidden")) tutupEdit();
+  btnEditAi.classList.toggle("hidden", !editKindForTab(tab));
   document.querySelectorAll(".tab").forEach((item) => {
     const active = item.dataset.tab === tab;
     item.classList.toggle("active", active);
@@ -766,7 +1334,14 @@ async function showTab(tab) {
   if (!resultFiles) return;
   const requestId = ++previewRequestId;
   const setPreview = (text) => {
-    if (requestId === previewRequestId) previewEl.textContent = text;
+    if (requestId === previewRequestId) {
+      previewEl.textContent = text;
+      unclearBar.classList.add("hidden");
+    }
+  };
+  // Hasil AI: bagian "[tidak jelas]" disorot dan bisa dilompati satu per satu.
+  const setMarked = (text) => {
+    if (requestId === previewRequestId) setPreviewMarked(text);
   };
   setPreview("Memuat hasil...");
   if (tab === "ai") {
@@ -777,7 +1352,7 @@ async function showTab(tab) {
         return;
       }
       const data = await response.json();
-      setPreview(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
+      setMarked(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
     } catch (error) { setPreview(`Gagal memuat hasil: ${error.message}`); }
     return;
   }
@@ -789,7 +1364,7 @@ async function showTab(tab) {
         const response = await apiFetch(`api/history/${encodeURIComponent(resultFiles)}/file/dokumen_${jenis}.md`);
         if (!response.ok) continue;
         const data = await response.json();
-        setPreview(data.content);
+        setMarked(data.content);
         return;
       }
       setPreview(empty);
@@ -804,7 +1379,7 @@ async function showTab(tab) {
         return;
       }
       const data = await response.json();
-      setPreview(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
+      setMarked(data.content.length > 200000 ? data.content.slice(0, 200000) + "\n...(dipotong)" : data.content);
     } catch (error) { setPreview(`Gagal memuat hasil: ${error.message}`); }
     return;
   }
@@ -835,10 +1410,12 @@ async function confirmRegenerate(kind) {
 
 btnAICleanup.addEventListener("click", async () => {
   if (!currentResultPath || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   if (hasResultFile("transkrip_rapi_ai.md") && !(await confirmRegenerate("transkrip rapi"))) return;
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_cleanup";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -855,22 +1432,26 @@ btnAICleanup.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai perapian transkrip AI");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_cleanup";
     log(`Perapian transkrip AI dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
 btnAINotulen.addEventListener("click", async () => {
   if (!currentResultPath || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   if (hasResultFile("notulen_ai.md") && !(await confirmRegenerate("notulensi rapat"))) return;
   aiRunning = true;
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_notulen";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -887,12 +1468,14 @@ btnAINotulen.addEventListener("click", async () => {
       throw new Error(error.detail || "Gagal memulai notulensi rapat AI");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_notulen";
     log(`Notulensi rapat AI dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 // ── Notulensi dari berkas teks (.txt / .md) ──────────────────────────
@@ -926,10 +1509,12 @@ setInterval(syncTextButton, 1500);
 btnTextNotulen.addEventListener("click", async () => {
   const file = textInput.files && textInput.files[0];
   if (!file || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   aiRunning = true;
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_notulen";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -939,12 +1524,14 @@ btnTextNotulen.addEventListener("click", async () => {
   try {
     const form = new FormData();
     form.append("file", file);
+    form.append("istilah", istilahValue());
     const response = await apiFetch("api/notulen/from-text", { method: "POST", body: form });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.detail || "Gagal memulai notulensi dari berkas teks");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_notulen";
     textInput.value = "";
@@ -952,7 +1539,8 @@ btnTextNotulen.addEventListener("click", async () => {
     log(`Notulensi rapat AI dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
@@ -981,6 +1569,7 @@ $("doc-cancel").addEventListener("click", () => docDialog.close());
 
 btnAIDocument.addEventListener("click", async () => {
   if (!currentResultPath || !aiReady || running) return;
+  if (!(await closeEditForJob())) return;
   try {
     if (!docTypes) {
       const response = await apiFetch("api/documents/types");
@@ -995,7 +1584,8 @@ btnAIDocument.addEventListener("click", async () => {
     }
     docDialog.showModal();
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
@@ -1008,6 +1598,7 @@ $("doc-form").addEventListener("submit", async (event) => {
   setActionControlsLocked(true);
   running = true;
   currentJobKind = "ai_document";
+  startCancelled = false;
   progressFloor = 0;
   setProgress(0, "");
   btnCancel.disabled = false;
@@ -1024,12 +1615,14 @@ $("doc-form").addEventListener("submit", async (event) => {
       throw new Error(error.detail || "Gagal memulai penyusunan dokumen resmi");
     }
     const job = await response.json();
+    if (abandonedStart(job)) return;
     currentJobId = job.id;
     currentJobKind = job.kind || "ai_document";
     log(`Penyusunan dokumen resmi dimulai: ${job.id}`);
     connectSSE(job.id);
   } catch (error) {
-    setError(error.message);
+    if (startCancelled) startCancelled = false;   // dibatalkan pengguna; galat susulan tidak ditampilkan
+    else setError(error.message);
   }
 });
 
@@ -1200,23 +1793,33 @@ function renderHistoryList() {
   });
 }
 
+let historyLoaded = false;
+let historyRenderKey = "";
 async function refreshHistory() {
   historyEl.setAttribute("aria-busy", "true");
-  setHistoryState("Memuat riwayat...");
+  // Status "memuat" hanya saat pertama; pembaruan berkala tidak mengosongkan daftar,
+  // supaya posisi gulir dan fokus keyboard tidak hilang.
+  if (!historyLoaded) setHistoryState("Memuat riwayat...");
   try {
     const response = await apiFetch("api/history");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     historyItems = (await response.json()).items || [];
-    renderHistoryList();
+    historyLoaded = true;
+    const key = JSON.stringify([historyItems, running, selectedHistoryName]);
+    if (key !== historyRenderKey) {
+      historyRenderKey = key;
+      renderHistoryList();
+    }
   } catch (error) {
-    showHistoryError("Riwayat gagal dimuat. Coba lagi.");
+    if (!historyLoaded) showHistoryError("Riwayat gagal dimuat. Coba lagi.");
   } finally {
     historyEl.setAttribute("aria-busy", "false");
   }
 }
 $("history-search").addEventListener("input", (event) => { historyQuery = event.target.value; renderHistoryList(); });
 
-function selectHistoryItem(item, li) {
+async function selectHistoryItem(item, li) {
+  if (!(await confirmLeaveEdit())) return;
   window.setTimeout(renderStepper, 0);
   scrollToResults();
   document.querySelectorAll(".history li").forEach((entry) => entry.classList.remove("active"));
@@ -1250,6 +1853,7 @@ function setHistoryState(message, stateClass = "") {
 }
 
 function showHistoryError(message) {
+  historyRenderKey = "";            // pembaruan berikutnya menggambar ulang daftar
   setHistoryState(message, "error");
   const retry = document.createElement("button");
   retry.className = "btn btn-text history-retry";
@@ -1381,8 +1985,12 @@ async function recoverActiveJob() {
     const response = await apiFetch("api/jobs/active");
     if (!response.ok) return;
     const data = await response.json();
-    const job = (data.items || [])[0];
-    if (!job || !["pending", "running"].includes(job.status)) return;
+    const activeItems = (data.items || []).filter((item) => ["pending", "running"].includes(item.status));
+    const job = activeItems[0];
+    if (!job) return;
+    if (activeItems.length > 1) {
+      log(`Ada ${activeItems.length - 1} proses lain yang masih berjalan. Hasilnya muncul di riwayat setelah selesai.`);
+    }
     currentJobId = job.id;
     currentJobKind = job.kind || "transcribe";
     running = true;
@@ -1424,6 +2032,14 @@ checkAuth().then((authenticated) => {
 setInterval(() => {
   if (!$("dashboard-shell").classList.contains("hidden")) refreshHistory();
 }, 15000);
-window.addEventListener("beforeunload", () => {
+window.addEventListener("beforeunload", (event) => {
+  // Berkas yang belum terkirim hanya ada di browser; muat ulang menghapusnya dari antrean.
+  const batchBelumTerkirim = batchRunning && batchFiles.some((item) => ["menunggu", "mengunggah"].includes(item.state));
+  if (editDirty() || batchBelumTerkirim) {
+    // Browser menampilkan peringatan bawaannya sendiri; teksnya tidak bisa diatur.
+    event.preventDefault();
+    event.returnValue = "";
+    return;
+  }
   if (eventSource) eventSource.close();
 });

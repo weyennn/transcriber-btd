@@ -14,8 +14,8 @@ def test_translation_rule_only_for_non_indonesian():
 def test_cleanup_prompt_translates_english_but_not_indonesian():
     _, inggris = ai_generator.build_cleanup_prompt("hello team", {"source_name": "x", "language": "en"})
     _, indonesia = ai_generator.build_cleanup_prompt("halo tim", {"source_name": "x", "language": "id"})
-    assert "berbahasa Inggris" in inggris and "7." in inggris
-    assert "berbahasa" not in indonesia and "7." not in indonesia
+    assert "berbahasa Inggris" in inggris and "PENGECUALIAN BAHASA" in inggris
+    assert "berbahasa" not in indonesia and "PENGECUALIAN BAHASA" not in indonesia
 
 
 def test_notulen_prompt_gets_translation_rule_for_english():

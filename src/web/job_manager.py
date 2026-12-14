@@ -26,6 +26,7 @@ from pathlib import Path
 
 from src.utils.config import max_concurrent_transcribe, queue_limits
 from src.utils.paths import UPLOAD_DIR
+from src.utils.istilah import simpan_istilah_rekaman
 from src.web import job_store
 
 HEARTBEAT_SECONDS = 15
@@ -66,6 +67,28 @@ def _remove_upload(path):
 
 class QueueFull(Exception):
     """Antrean transkripsi tidak menerima job baru; pesan siap ditampilkan ke pengguna."""
+
+
+class JobConflict(Exception):
+    """Job sejenis untuk folder hasil yang sama masih berjalan atau menunggu."""
+
+
+ACTIVE_STATUSES = {"pending", "running"}
+AI_KIND_LABEL = {"ai_notulen": "notulensi", "ai_cleanup": "transkrip rapi", "ai_document": "dokumen resmi"}
+
+
+def _resolved(path) -> Path | None:
+    try:
+        return Path(path).resolve() if path else None
+    except (OSError, ValueError):
+        return None
+
+
+def _job_folder(job) -> Path | None:
+    """Folder hasil yang ditulis job: folder pesanan untuk transkripsi, audio_path untuk job AI."""
+    if job.kind == "transcribe":
+        return _resolved((job.config or {}).get("output_dir"))
+    return _resolved(job.audio_path)
 
 
 class EventLog:
@@ -125,6 +148,9 @@ class TranscribeJob:
         self.created_at = time.time()
         self.thread = None
         self.queue_position = 0  # 0 = tidak sedang menunggu
+        # Progres terakhir, untuk polling status (antrean multi-berkas di browser).
+        self.progress = 0
+        self.message = "Menunggu worker..."
 
     def to_dict(self):
         return {
@@ -137,6 +163,8 @@ class TranscribeJob:
             "error": self.error,
             "created_at": self.created_at,
             "queue_position": self.queue_position,
+            "progress": self.progress,
+            "message": self.message,
         }
 
 
@@ -230,6 +258,7 @@ class JobManager:
                 last = position
                 job.queue_position = position
                 message = f"Menunggu antrean · urutan {position}"
+                job.message = message
                 _store_update(job, message=message)
                 job.events.put({"type": "log", "message": message})
                 job.events.put({"type": "progress", "percent": 0, "message": message})
@@ -275,15 +304,8 @@ class JobManager:
 
     def create_cleanup(self, output_dir, owner_id="legacy") -> TranscribeJob:
         """Job rapikan AI: bersihkan transkrip di output_dir → TXT."""
-        job_id = uuid.uuid4().hex[:12]
-        job = TranscribeJob(job_id, output_dir, {}, kind="ai_cleanup", owner_id=owner_id)
-        self._register(job)
-        job_store.create(job)
-        job.thread = threading.Thread(
-            target=self._run_cleanup, args=(job,), daemon=True, name=f"cleanup-{job_id}"
-        )
-        job.thread.start()
-        return job
+        job = TranscribeJob(uuid.uuid4().hex[:12], output_dir, {}, kind="ai_cleanup", owner_id=owner_id)
+        return self._start_ai(job, self._run_cleanup, "cleanup")
 
     def create_ai(self, output_dir, owner_id="legacy", notulis="") -> TranscribeJob:
         """Job notulen AI: rangkum transkrip di output_dir → DOCX.
@@ -291,42 +313,71 @@ class JobManager:
         notulis: nama pencatat dari akun Google yang login; dicetak di kolom
         Pencatat/Notulis. Kosong = biarkan isian dari AI.
         """
-        job_id = uuid.uuid4().hex[:12]
-        job = TranscribeJob(job_id, output_dir, {"notulis": notulis}, kind="ai_notulen", owner_id=owner_id)
-        self._register(job)
-        job_store.create(job)
-
-        job.thread = threading.Thread(
-            target=self._run_ai, args=(job,), daemon=True, name=f"ai-{job_id}"
-        )
-        job.thread.start()
-        return job
+        job = TranscribeJob(uuid.uuid4().hex[:12], output_dir, {"notulis": notulis},
+                            kind="ai_notulen", owner_id=owner_id)
+        return self._start_ai(job, self._run_ai, "ai")
 
     def create_document(self, output_dir, jenis="laporan_kegiatan", judul="",
                         kepala=None, owner_id="legacy") -> TranscribeJob:
         """Job dokumen resmi: susun naskah dinas dari transkrip di output_dir → MD, DOCX, PDF."""
-        job_id = uuid.uuid4().hex[:12]
         config = {"jenis": jenis, "judul": judul, "kepala": kepala or {}}
-        job = TranscribeJob(job_id, output_dir, config, kind="ai_document", owner_id=owner_id)
-        self._register(job)
-        job_store.create(job)
-        job.thread = threading.Thread(
-            target=self._run_document, args=(job,), daemon=True, name=f"document-{job_id}"
-        )
-        job.thread.start()
+        job = TranscribeJob(uuid.uuid4().hex[:12], output_dir, config, kind="ai_document", owner_id=owner_id)
+        return self._start_ai(job, self._run_document, "document")
+
+    def _start_ai(self, job, target, prefix) -> TranscribeJob:
+        """Daftarkan job AI bila lolos batas, lalu jalankan threadnya.
+
+        Raises QueueFull bila pengguna sudah memegang batas job AI-nya, dan
+        JobConflict bila job sejenis untuk folder yang sama belum selesai.
+        """
+        self._register(job, admit=self._admit_ai)
+        try:
+            job_store.create(job)
+            job.thread = threading.Thread(target=target, args=(job,), daemon=True, name=f"{prefix}-{job.id}")
+            job.thread.start()
+        except BaseException:
+            # Thread belum jalan: job jangan tertinggal sebagai "pending" dan memakan jatah pengguna.
+            with self._lock:
+                self._jobs.pop(job.id, None)
+            raise
         return job
 
-    def _register(self, job):
+    def _admit_ai(self, job):
+        """Dipanggil di bawah self._lock sebelum job AI didaftarkan."""
+        mine = [j for j in self._jobs.values()
+                if j.owner_id == job.owner_id and j.kind != "transcribe" and j.status in ACTIVE_STATUSES]
+        folder = _job_folder(job)
+        if folder is not None and any(j.kind == job.kind and _job_folder(j) == folder for j in mine):
+            label = AI_KIND_LABEL.get(job.kind, "AI")
+            raise JobConflict(f"Pembuatan {label} untuk hasil ini masih berjalan. Tunggu sampai selesai.")
+        batas = self._limits.get("ai_per_user", 2)
+        if len(mine) >= batas:
+            raise QueueFull(f"Anda sudah punya {len(mine)} proses AI yang berjalan atau menunggu "
+                            f"(batas {batas}). Tunggu salah satunya selesai.")
+
+    def folder_busy(self, folder, owner_id) -> bool:
+        """True bila ada job milik pengguna ini yang masih menulis ke folder hasil tersebut."""
+        target = _resolved(folder)
+        if target is None:
+            return False
+        with self._lock:
+            return any(j.owner_id == owner_id and j.status in ACTIVE_STATUSES and _job_folder(j) == target
+                       for j in self._jobs.values())
+
+    def _register(self, job, admit=None):
         """Daftarkan job baru dan buang job selesai yang sudah lama dari RAM.
 
         Status job lama tetap tersedia dari SQLite; yang dibuang hanya objek
-        beserta catatan event-nya.
+        beserta catatan event-nya. `admit` (opsional) memeriksa batas di bawah
+        kunci yang sama, sehingga dua permintaan bersamaan tidak lolos berdua.
         """
         batas = time.time() - FINISHED_JOB_TTL_SECONDS
         with self._lock:
             for job_id in [k for k, j in self._jobs.items()
                            if j.finished_at is not None and j.finished_at < batas]:
                 del self._jobs[job_id]
+            if admit is not None:
+                admit(job)
             self._jobs[job.id] = job
 
     def _finish(self, job):
@@ -368,6 +419,7 @@ class JobManager:
             job.events.put({"type": "log", "message": msg})
 
         def on_progress(pct, msg):
+            job.progress, job.message = pct, msg
             # SQLite hanya ditulis saat persen berubah; ribuan segmen tidak
             # perlu ribuan commit. Event ke browser tetap dikirim tiap kali.
             if pct != last_saved["percent"]:
@@ -383,6 +435,12 @@ class JobManager:
         def on_finished(out_dir, metadata):
             job.output_dir = out_dir
             job.metadata = metadata
+            if job.config.get("istilah"):
+                # Rujukan ejaan untuk Rapi AI dan notulen yang dibuat nanti dari hasil ini.
+                try:
+                    simpan_istilah_rekaman(out_dir, job.config["istilah"])
+                except OSError as exc:
+                    job.events.put({"type": "log", "message": f"Peringatan: daftar istilah tidak tersimpan ({exc})"})
             job.events.put({"type": "finished", "output_dir": Path(out_dir).name,
                             "metadata": metadata})
 
@@ -427,7 +485,7 @@ class JobManager:
             terminal_fields = {"status": job.status, "output_dir": job.output_dir,
                                "metadata_json": job.metadata, "error": job.error}
             if job.status == "done":
-                terminal_fields["progress"] = 100
+                terminal_fields["progress"] = job.progress = 100
             _store_update(job, **terminal_fields)
         finally:
             # Unggahan sudah diproses (atau job berakhir); jangan menumpuk di disk.
@@ -437,18 +495,25 @@ class JobManager:
             # Penanda akhir stream wajib terkirim apa pun yang terjadi.
             self._finish(job)
 
-    # ── Runner AI cleanup ──────────────────────────────────────────────
-    def _run_cleanup(self, job):
-        with self._ai_slot:
+    # ── Runner job AI (rapikan, dokumen resmi, notulen) ────────────────
+    def _run_ai_work(self, job, start_message, log_label, work, error_with_type=True):
+        """Kerangka bersama job AI.
+
+        Penulisan status lewat `_store_update` (gagal tulis tidak menggagalkan job)
+        dan penanda akhir stream dikirim di `finally`, sehingga browser tidak
+        menunggu selamanya bila ada galat tak terduga.
+        """
+        try:
             job.status = "running"
-            job_store.update(job, status=job.status, message="AI sedang merapikan transkrip")
-            job.events.put({"type": "log", "message": f"Job rapikan AI {job.id} dimulai."})
+            _store_update(job, status=job.status, message=start_message)
+            job.events.put({"type": "log", "message": f"{log_label} {job.id} dimulai."})
 
             def on_log(msg):
                 job.events.put({"type": "log", "message": msg})
 
             def on_progress(pct, msg):
-                job_store.update(job, progress=pct, message=msg)
+                job.progress, job.message = pct, msg
+                _store_update(job, progress=pct, message=msg)
                 job.events.put({"type": "progress", "percent": pct, "message": msg})
 
             def on_finished(result):
@@ -461,124 +526,70 @@ class JobManager:
                 # Event galat dikirim sekali oleh blok except di bawah.
                 job.error = err
 
+            callbacks = {
+                "on_log": on_log, "on_progress": on_progress,
+                "on_finished": on_finished, "on_error": on_error,
+                "cancel_event": job.cancel_event,
+            }
             try:
-                from src.notulen.ai_generator import generate_cleanup
-                generate_cleanup(job.audio_path, {
-                    "on_log": on_log, "on_progress": on_progress,
-                    "on_finished": on_finished, "on_error": on_error,
-                    "cancel_event": job.cancel_event,
-                })
-                job.status = "done"
+                work(callbacks)
+                if job.status != "cancelled":
+                    job.status = "done"
             except CancelledError:
                 job.status = "cancelled"
-                job_store.update(job, status=job.status, message="Dibatalkan")
+                _store_update(job, status=job.status, message="Dibatalkan")
                 job.events.put({"type": "cancelled"})
             except Exception as e:  # noqa: BLE001
                 job.status = "error"
                 job.error = str(e)
-                job.events.put({"type": "error", "error": f"{type(e).__name__}: {e}"})
-            job_store.update(job, status=job.status, output_dir=job.output_dir,
-                             metadata_json=job.metadata, error=job.error,
-                             progress=100 if job.status == "done" else 0)
-            self._finish(job)
+                job.events.put({"type": "error",
+                                "error": f"{type(e).__name__}: {e}" if error_with_type else job.error})
 
-    # ── Runner dokumen resmi ───────────────────────────────────────────
-    def _run_document(self, job):
-        with self._ai_slot:
-            job.status = "running"
-            job_store.update(job, status=job.status, message="AI sedang menyusun dokumen resmi")
-            job.events.put({"type": "log", "message": f"Job dokumen resmi {job.id} dimulai."})
-
-            def on_log(msg):
-                job.events.put({"type": "log", "message": msg})
-
-            def on_progress(pct, msg):
-                job_store.update(job, progress=pct, message=msg)
-                job.events.put({"type": "progress", "percent": pct, "message": msg})
-
-            def on_finished(result):
-                job.output_dir = job.audio_path
-                job.metadata = result
-                job.events.put({"type": "finished", "output_dir": Path(job.output_dir).name,
-                                "metadata": result})
-
-            try:
-                from src.pandora_documents.layanan import susun_dokumen
-                susun_dokumen(job.audio_path, job.config.get("jenis", "laporan_kegiatan"),
-                              job.config.get("judul", ""), job.config.get("kepala"), {
-                    "on_log": on_log, "on_progress": on_progress,
-                    "on_finished": on_finished,
-                    "cancel_event": job.cancel_event,
-                })
-                job.status = "done"
-            except CancelledError:
-                job.status = "cancelled"
-                job_store.update(job, status=job.status, message="Dibatalkan")
-                job.events.put({"type": "cancelled"})
-            except Exception as e:  # noqa: BLE001
+            if job.status == "done":
+                job.progress = 100
+            terminal_fields = {"status": job.status, "output_dir": job.output_dir,
+                               "metadata_json": job.metadata, "error": job.error,
+                               "progress": 100 if job.status == "done" else 0}
+            _store_update(job, **terminal_fields)
+        except BaseException as exc:
+            # Galat di luar pekerjaan AI (mis. thread dihentikan): status tetap berakhir.
+            if job.status in ACTIVE_STATUSES:
                 job.status = "error"
-                job.error = str(e)
+                job.error = job.error or f"{type(exc).__name__}: {exc}"
                 job.events.put({"type": "error", "error": job.error})
-            job_store.update(job, status=job.status, output_dir=job.output_dir,
-                             metadata_json=job.metadata, error=job.error,
-                             progress=100 if job.status == "done" else 0)
+            raise
+        finally:
             self._finish(job)
 
-    # ── Runner notulen AI ──────────────────────────────────────────────
+    def _run_cleanup(self, job):
+        def work(callbacks):
+            from src.notulen.ai_generator import generate_cleanup
+            generate_cleanup(job.audio_path, callbacks)
+
+        with self._ai_slot:
+            self._run_ai_work(job, "AI sedang merapikan transkrip", "Job rapikan AI", work)
+
+    def _run_document(self, job):
+        def work(callbacks):
+            from src.pandora_documents.layanan import susun_dokumen
+            susun_dokumen(job.audio_path, job.config.get("jenis", "laporan_kegiatan"),
+                          job.config.get("judul", ""), job.config.get("kepala"), callbacks)
+
+        with self._ai_slot:
+            self._run_ai_work(job, "AI sedang menyusun dokumen resmi", "Job dokumen resmi", work,
+                              error_with_type=False)
+
     def _run_ai(self, job):
         with self._ai_slot:
             self._run_ai_job(job)
 
     def _run_ai_job(self, job):
-        job.status = "running"
-        job_store.update(job, status=job.status, message="AI sedang menyusun notulen")
-        job.events.put({"type": "log", "message": f"Job AI {job.id} dimulai."})
-
-        def on_log(msg):
-            job.events.put({"type": "log", "message": msg})
-
-        def on_progress(pct, msg):
-            job_store.update(job, progress=pct, message=msg)
-            job.events.put({"type": "progress", "percent": pct, "message": msg})
-
-        def on_finished(result):
-            job.output_dir = job.audio_path
-            job.metadata = result
-            job.events.put({"type": "finished", "output_dir": Path(job.output_dir).name,
-                            "metadata": result})
-
-        def on_error(err):
-            # Event galat dikirim sekali oleh blok except di bawah.
-            job.error = err
-
-        callbacks = {
-            "on_log": on_log,
-            "on_progress": on_progress,
-            "on_finished": on_finished,
-            "on_error": on_error,
-        }
-
-        try:
+        def work(callbacks):
             from src.notulen.ai_generator import generate_notulen_docx
-            generate_notulen_docx(job.audio_path, {**callbacks, "cancel_event": job.cancel_event,
+            generate_notulen_docx(job.audio_path, {**callbacks,
                                                    "notulis": (job.config or {}).get("notulis", "")})
-            if job.status != "cancelled":
-                job.status = "done"
-        except CancelledError:
-            job.status = "cancelled"
-            job_store.update(job, status=job.status, message="Dibatalkan")
-            job.events.put({"type": "cancelled"})
-        except Exception as e:  # noqa: BLE001
-            job.status = "error"
-            job.error = str(e)
-            job.events.put({"type": "error", "error": f"{type(e).__name__}: {e}"})
 
-        terminal_fields = {"status": job.status, "output_dir": job.output_dir,
-                           "metadata_json": job.metadata, "error": job.error}
-        if job.status == "done":
-            terminal_fields["progress"] = 100
-        job_store.update(job, **terminal_fields)
-        self._finish(job)
+        self._run_ai_work(job, "AI sedang menyusun notulen", "Job AI", work)
 
     # ── SSE generator ───────────────────────────────────────────────────
     def event_stream(self, job_id, owner_id=None, after=0):

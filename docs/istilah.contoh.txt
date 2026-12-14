@@ -1,0 +1,20 @@
+# Daftar istilah lembaga untuk Pandora (rujukan ejaan Rapi AI dan notulen).
+#
+# Cara memasang: salin berkas ini menjadi `istilah.txt` di folder konfigurasi
+# server (CONFIG_DIR; di Docker: DATA_DIR/config/istilah.txt). Perubahan
+# langsung berlaku untuk job AI berikutnya, tanpa deploy ulang.
+#
+# Aturan:
+# - Satu istilah per baris. Baris diawali # adalah komentar.
+# - Boleh diberi keterangan bunyi yang sering salah ditulis mesin, misalnya
+#   PTT: sering terdengar "pe te te"
+# - Isi hanya istilah yang sering muncul dan sering salah ditulis. Daftar yang
+#   terlalu panjang menambah biaya AI dan bisa membuat AI memaksakan istilah.
+#   Batas: 300 baris atau 6.000 karakter; sisanya diabaikan.
+# - Nama orang yang hanya muncul di satu rapat lebih tepat diisi di kolom
+#   "Nama dan istilah dalam rekaman" saat mengunggah, bukan di sini.
+#
+# Contoh (ganti dengan istilah yang benar-benar dipakai):
+# UGM: Universitas Gadjah Mada
+# RKAT: Rencana Kerja dan Anggaran Tahunan, sering terdengar "er ka a te"
+# OJS: Open Journal Systems
